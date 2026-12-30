@@ -550,4 +550,107 @@ class SimulacionPropagacionTests(TestCase):
         self.assertEqual(np.sum(mask_limpia[40:42, 40:42]), 0)
         self.assertEqual(np.sum(mask_limpia[10:16, 10:16]), 36)
 
+    def test_endpoint_terreno_3d_simulacion(self):
+        """
+        Test 19: Verifica que el endpoint GET /api/v1/predicciones/simulaciones/<id>/terreno_3d/
+        retorne la malla DEM Copernicus, tiempos de arribo continuos, combustibles/cortafuegos
+        y viviendas rurales proyectadas sobre la malla 3D.
+        """
+        simulacion = SimulacionPropagacion.objects.create(
+            modelo_motor=self.modelo_motor,
+            punto_ignicion=self.punto,
+            horizonte_horas=6,
+            parametros_entrada={"viento_kmh": 18.0, "dir_viento_grados": 270.0, "ffmc": 86.0}
+        )
+        ejecutar_simulacion_propagacion(simulacion.id_simulacion)
+
+        Vivienda.objects.create(
+            comunidad=self.comunidad,
+            codigo="VIV-3D-001",
+            nombre_responsable="Familia Quispe",
+            latitud=-15.0170,
+            longitud=-73.7790,
+            habitantes=5,
+            activa=True,
+        )
+
+        url = f"/api/v1/predicciones/simulaciones/{simulacion.id_simulacion}/terreno_3d/?mesh_size=64"
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.data
+        n = data["grid_size"]
+        self.assertEqual(n, 64)
+        self.assertEqual(len(data["elevaciones"]), n * n)
+        self.assertEqual(len(data["combustibles"]), n * n)
+        self.assertEqual(len(data["tiempo_arribo_min"]), n * n)
+        self.assertGreater(data["max_elev_m"], data["min_elev_m"])
+        self.assertTrue(any(t >= 0 for t in data["tiempo_arribo_min"]))
+        self.assertIn("viento", data)
+        self.assertIn("ignicion", data)
+        self.assertGreaterEqual(len(data["viviendas"]), 1)
+
+    def test_endpoint_simulacion_huayco_2d_y_3d(self):
+        """
+        Test 20: Verifica el simulador físico de huaycos (flujo de detritos post-incendio)
+        en POST /api/v1/predicciones/huaycos/simular/, validando zonas GeoJSON 2D y malla 3D.
+        """
+        url = "/api/v1/predicciones/huaycos/simular/"
+        payload = {
+            "lat": -15.0045,
+            "lon": -73.7765,
+            "lluvia_mm_h": 45.0,
+            "lluvia_previa_72h_mm": 70.0,
+            "horizonte_min": 60,
+            "mesh_size": 64,
+            "usar_post_incendio": True,
+        }
+        response = self.client.post(url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.data
+        self.assertIn("resumen", data)
+        self.assertIn("geojson", data)
+        self.assertIn("terreno_3d", data)
+
+        self.assertGreater(data["resumen"]["area_afectada_m2"], 0)
+        self.assertGreater(data["resumen"]["distancia_recorrida_m"], 0)
+        self.assertGreater(len(data["geojson"]["features"]), 0)
+
+        t3d = data["terreno_3d"]
+        n = t3d["grid_size"]
+        self.assertEqual(n, 64)
+        self.assertEqual(len(t3d["elevaciones"]), n * n)
+        self.assertEqual(len(t3d["tiempo_arribo_min"]), n * n)
+        self.assertEqual(len(t3d["profundidades_m"]), n * n)
+        self.assertTrue(any(p > 0.15 for p in t3d["profundidades_m"]))
+
+    def test_huayco_no_se_activa_con_lluvia_baja_y_suelo_seco(self):
+        """
+        Test 21: Verifica que con lluvia baja (10 mm/h) y 0 mm de lluvia antecedente
+        el suelo infiltra el agua y NO se genera un falso huayco (sin_activacion, 0 m²).
+        """
+        url = "/api/v1/predicciones/huaycos/simular/"
+        payload = {
+            "lat": -15.0164,
+            "lon": -73.7760,
+            "lluvia_mm_h": 10.0,
+            "lluvia_previa_72h_mm": 0.0,
+            "horizonte_min": 60,
+            "mesh_size": 64,
+            "usar_post_incendio": False,
+        }
+        response = self.client.post(url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        res = response.data["resumen"]
+        self.assertFalse(res["activado"])
+        self.assertEqual(res["nivel_riesgo"], "sin_activacion")
+        self.assertEqual(res["area_afectada_m2"], 0.0)
+        self.assertEqual(len(response.data["geojson"]["features"]), 0)
+        self.assertGreater(res["umbral_detonacion_mm_h"], 10.0)
+
+
+
+
 

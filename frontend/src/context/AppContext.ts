@@ -75,8 +75,8 @@ export interface AppContextType {
   handleApplyCustomDates: (desde: string, hasta: string) => Promise<void>;
   selectedIncidente: Incidente | null;
   setSelectedIncidente: (inc: Incidente | null) => void;
-  sidebarTab: 'incidentes' | 'firms' | 'riesgo' | 'simulacion' | 'meteo' | 'brigadas';
-  setSidebarTab: (tab: 'incidentes' | 'firms' | 'riesgo' | 'simulacion' | 'meteo' | 'brigadas') => void;
+  sidebarTab: 'incidentes' | 'firms' | 'riesgo' | 'simulacion' | 'huaycos' | 'meteo' | 'brigadas';
+  setSidebarTab: (tab: 'incidentes' | 'firms' | 'riesgo' | 'simulacion' | 'huaycos' | 'meteo' | 'brigadas') => void;
 }
 
 export function useAppContext(): AppContextType {

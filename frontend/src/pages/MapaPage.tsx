@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Flame,
   Radio,
@@ -19,11 +19,17 @@ import {
   CheckCircle,
   Info,
   RotateCcw,
-  Calendar
+  Calendar,
+  Box,
+  CloudRain,
+  Waves
 } from 'lucide-react';
 import { TacticalMap } from '../components/TacticalMap';
+import { FireSimulation3DModal } from '../components/FireSimulation3DModal';
+import { HuaycoSimulation3DModal } from '../components/HuaycoSimulation3DModal';
 import { useAppContext } from '../context/AppContext';
-import { evaluarViviendasSimulacion } from '../services/api';
+import { evaluarViviendasSimulacion, simularHuaycoAndino, fetchHistoricoHuaycosANA } from '../services/api';
+import type { SimulacionHuaycoResponse, HistoricoHuaycosANAResponse } from '../types';
 
 export const MapaPage: React.FC = () => {
   const {
@@ -88,6 +94,58 @@ export const MapaPage: React.FC = () => {
   const [isSimulating, setIsSimulating] = useState<boolean>(false);
   const [isEvaluatingHouses, setIsEvaluatingHouses] = useState<boolean>(false);
   const [evalResult, setEvalResult] = useState<any | null>(null);
+  const [is3DModalOpen, setIs3DModalOpen] = useState<boolean>(false);
+
+  // Separación operativa por temporadas andinas:
+  // 'seca' (May–Nov: Incendios Forestales) vs 'lluvias' (Dic–Abr: Huaycos / Quebradas)
+  const [temporadaActiva, setTemporadaActiva] = useState<'seca' | 'lluvias'>('seca');
+
+  const handleCambiarTemporada = (nueva: 'seca' | 'lluvias') => {
+    setTemporadaActiva(nueva);
+    if (nueva === 'lluvias') {
+      setSidebarTab('huaycos');
+      setShowRios(true);
+      setShowCarreteras(true);
+    } else if (sidebarTab === 'huaycos') {
+      setSidebarTab('simulacion');
+    }
+  };
+
+  // Huaycos / Flujos de detritos simulator state (independiente de incendios por defecto)
+  const [huaycoLat, setHuaycoLat] = useState<string>('-15.0164');
+  const [huaycoLon, setHuaycoLon] = useState<string>('-73.7760');
+  const [huaycoLluvia, setHuaycoLluvia] = useState<number>(42);
+  const [huaycoLluvia72h, setHuaycoLluvia72h] = useState<number>(65);
+  const [huaycoHorizonteMin, setHuaycoHorizonteMin] = useState<number>(60);
+  const [huaycoPostIncendio, setHuaycoPostIncendio] = useState<boolean>(false);
+  const [isSimulatingHuayco, setIsSimulatingHuayco] = useState<boolean>(false);
+  const [huaycoResult, setHuaycoResult] = useState<SimulacionHuaycoResponse | null>(null);
+  const [showHuaycoLayer, setShowHuaycoLayer] = useState<boolean>(true);
+  const [isHuayco3DOpen, setIsHuayco3DOpen] = useState<boolean>(false);
+
+  // Historial oficial ANA (Puntos Críticos de Quebradas + Huaycos Históricos 2020–2026)
+  const [historicoANA, setHistoricoANA] = useState<HistoricoHuaycosANAResponse | null>(null);
+  const [loadingANA, setLoadingANA] = useState<boolean>(false);
+  const [showHistoricoANA, setShowHistoricoANA] = useState<boolean>(true);
+  const [anaSubTab, setAnaSubTab] = useState<'criticas' | 'eventos'>('criticas');
+
+  useEffect(() => {
+    if (temporadaActiva !== 'lluvias' || historicoANA) return;
+    let cancelled = false;
+    Promise.resolve().then(async () => {
+      if (cancelled) return;
+      setLoadingANA(true);
+      try {
+        const res = await fetchHistoricoHuaycosANA(false);
+        if (!cancelled && res) setHistoricoANA(res);
+      } finally {
+        if (!cancelled) setLoadingANA(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [temporadaActiva, historicoANA]);
 
   const incidentesActivos = incidentes.filter((inc) => inc.estado !== 'cerrado');
   const focosModisCount = focos.filter((f) => f.sensor === 'MODIS').length;
@@ -118,10 +176,10 @@ export const MapaPage: React.FC = () => {
           setSelectedIncidente(inc);
           setSidebarTab('incidentes');
         }}
-        showModis={showModis}
-        showViirs={showViirs}
-        showSerfor={showSerfor}
-        showRiesgoOcurrencia={showRiesgoOcurrencia}
+        showModis={temporadaActiva === 'seca' && showModis}
+        showViirs={temporadaActiva === 'seca' && showViirs}
+        showSerfor={temporadaActiva === 'seca' && showSerfor}
+        showRiesgoOcurrencia={temporadaActiva === 'seca' && showRiesgoOcurrencia}
         showIncidentes={showIncidentes}
         showBrigadas={showBrigadas}
         showViviendas={showViviendas}
@@ -149,68 +207,204 @@ export const MapaPage: React.FC = () => {
         onMapCreateIncident={onOpenCreateIncidentWithCoords}
         onMapCreateVivienda={onOpenCreateViviendaWithCoords}
         onMapSetSimCoords={(lat, lon) => {
+          setTemporadaActiva('seca');
           setSimLat(lat.toString());
           setSimLon(lon.toString());
           setSidebarTab('simulacion');
         }}
         simulacionGeojson={simulacionGeojson}
-        showSimulacionIsocronas={showSimulacionIsocronas}
+        showSimulacionIsocronas={temporadaActiva === 'seca' && showSimulacionIsocronas}
         onToggleSimulacionIsocronas={setShowSimulacionIsocronas}
+        huaycoGeojson={huaycoResult?.geojson || null}
+        showHuaycoLayer={temporadaActiva === 'lluvias' && showHuaycoLayer}
+        historicoHuaycosANA={historicoANA}
+        showHistoricoHuaycosANA={temporadaActiva === 'lluvias' && showHistoricoANA}
+        onMapSetHuaycoCoords={(lat, lon) => {
+          setTemporadaActiva('lluvias');
+          setHuaycoLat(lat.toString());
+          setHuaycoLon(lon.toString());
+          setSidebarTab('huaycos');
+        }}
       />
 
       {/* Operational Right Sidebar */}
       <aside className="ops-sidebar">
-        <div className="sidebar-tabs" style={{ gridTemplateColumns: 'repeat(7, 1fr)' }}>
+        {/* Selector de Temporada Climática Andina (Separación Fuego vs Huaycos) */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            gap: '6px',
+            padding: '8px 10px',
+            background: 'rgba(6, 12, 24, 0.92)',
+            borderBottom: '1px solid var(--border-subtle)',
+          }}
+        >
           <button
-            className={`sidebar-tab-btn ${sidebarTab === 'incidentes' ? 'active' : ''}`}
-            onClick={() => setSidebarTab('incidentes')}
-            title="Incidentes Operacionales"
+            type="button"
+            onClick={() => handleCambiarTemporada('seca')}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '2px',
+              padding: '7px 6px',
+              borderRadius: '7px',
+              cursor: 'pointer',
+              background:
+                temporadaActiva === 'seca'
+                  ? 'linear-gradient(135deg, rgba(234, 88, 12, 0.28), rgba(245, 158, 11, 0.16))'
+                  : 'rgba(255, 255, 255, 0.03)',
+              border:
+                temporadaActiva === 'seca'
+                  ? '1px solid rgba(249, 115, 22, 0.7)'
+                  : '1px solid rgba(255, 255, 255, 0.08)',
+              color: temporadaActiva === 'seca' ? '#fb923c' : '#94a3b8',
+              transition: 'all 0.15s ease',
+            }}
+            title="Modo Temporada Seca: Incendios Forestales (Mayo - Noviembre)"
           >
-            <Flame size={14} />
-            <span>Incidentes</span>
+            <span style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11.5px', fontWeight: 800 }}>
+              <Flame size={13} color={temporadaActiva === 'seca' ? '#fb923c' : '#64748b'} />
+              Incendios
+            </span>
+            <span style={{ fontSize: '9.5px', color: temporadaActiva === 'seca' ? '#fed7aa' : '#64748b' }}>
+              Temp. Seca (May–Nov)
+            </span>
           </button>
+
           <button
-            className={`sidebar-tab-btn ${sidebarTab === 'firms' ? 'active' : ''}`}
-            onClick={() => setSidebarTab('firms')}
-            title="Detecciones Satelitales NASA FIRMS & SERFOR"
+            type="button"
+            onClick={() => handleCambiarTemporada('lluvias')}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '2px',
+              padding: '7px 6px',
+              borderRadius: '7px',
+              cursor: 'pointer',
+              background:
+                temporadaActiva === 'lluvias'
+                  ? 'linear-gradient(135deg, rgba(2, 132, 199, 0.28), rgba(6, 182, 212, 0.16))'
+                  : 'rgba(255, 255, 255, 0.03)',
+              border:
+                temporadaActiva === 'lluvias'
+                  ? '1px solid rgba(56, 189, 248, 0.7)'
+                  : '1px solid rgba(255, 255, 255, 0.08)',
+              color: temporadaActiva === 'lluvias' ? '#38bdf8' : '#94a3b8',
+              transition: 'all 0.15s ease',
+            }}
+            title="Modo Temporada de Lluvias: Huaycos y Quebradas (Diciembre - Abril)"
           >
-            <Radio size={14} />
-            <span>Satelital</span>
+            <span style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11.5px', fontWeight: 800 }}>
+              <CloudRain size={13} color={temporadaActiva === 'lluvias' ? '#38bdf8' : '#64748b'} />
+              Huaycos
+            </span>
+            <span style={{ fontSize: '9.5px', color: temporadaActiva === 'lluvias' ? '#bae6fd' : '#64748b' }}>
+              Temp. Lluvias (Dic–Abr)
+            </span>
           </button>
-          <button
-            className={`sidebar-tab-btn ${sidebarTab === 'riesgo' ? 'active' : ''}`}
-            onClick={() => setSidebarTab('riesgo')}
-            title="Modelo ML Riesgo de Ocurrencia Territorial"
-            style={sidebarTab === 'riesgo' ? { borderBottom: '2px solid #f59e0b', color: '#f59e0b', background: 'rgba(245, 158, 11, 0.12)' } : {}}
-          >
-            <ShieldAlert size={14} color="#f59e0b" />
-            <span style={{ color: '#f59e0b', fontWeight: 700 }}>Riesgo ML</span>
-          </button>
-          <button
-            className={`sidebar-tab-btn ${sidebarTab === 'simulacion' ? 'active' : ''}`}
-            onClick={() => setSidebarTab('simulacion')}
-            title="Simulador de Propagación de Fuego Cell2Fire Eliptico Andino"
-            style={sidebarTab === 'simulacion' ? { borderBottom: '2px solid #f97316', color: '#f97316', background: 'rgba(249, 115, 22, 0.12)' } : {}}
-          >
-            <Flame size={14} color="#f97316" />
-            <span style={{ color: '#f97316', fontWeight: 700 }}>Simulador</span>
-          </button>
-          <button
-            className={`sidebar-tab-btn ${sidebarTab === 'meteo' ? 'active' : ''}`}
-            onClick={() => setSidebarTab('meteo')}
-            title="Meteorología Open-Meteo & FWI"
-          >
-            <Thermometer size={14} />
-            <span>Meteo</span>
-          </button>
-          <button
-            className={`sidebar-tab-btn ${sidebarTab === 'brigadas' ? 'active' : ''}`}
-            onClick={() => setSidebarTab('brigadas')}
-            title="Brigadas de Respuesta"
-          >
-            <Shield size={14} />
-            <span>Brigadas</span>
-          </button>
+        </div>
+
+        <div
+          className="sidebar-tabs"
+          style={{
+            gridTemplateColumns: temporadaActiva === 'seca' ? 'repeat(6, 1fr)' : 'repeat(4, 1fr)',
+          }}
+        >
+          {temporadaActiva === 'seca' ? (
+            <>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'incidentes' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('incidentes')}
+                title="Incidentes Operacionales"
+              >
+                <Flame size={14} />
+                <span>Incidentes</span>
+              </button>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'firms' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('firms')}
+                title="Detecciones Satelitales NASA FIRMS & SERFOR"
+              >
+                <Radio size={14} />
+                <span>Satelital</span>
+              </button>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'riesgo' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('riesgo')}
+                title="Modelo ML Riesgo de Ocurrencia Territorial"
+                style={sidebarTab === 'riesgo' ? { borderBottom: '2px solid #f59e0b', color: '#f59e0b', background: 'rgba(245, 158, 11, 0.12)' } : {}}
+              >
+                <ShieldAlert size={14} color="#f59e0b" />
+                <span style={{ color: '#f59e0b', fontWeight: 700 }}>Riesgo ML</span>
+              </button>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'simulacion' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('simulacion')}
+                title="Simulador de Propagación de Fuego Cell2Fire Eliptico Andino"
+                style={sidebarTab === 'simulacion' ? { borderBottom: '2px solid #f97316', color: '#f97316', background: 'rgba(249, 115, 22, 0.12)' } : {}}
+              >
+                <Flame size={14} color="#f97316" />
+                <span style={{ color: '#f97316', fontWeight: 700 }}>Simulador</span>
+              </button>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'meteo' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('meteo')}
+                title="Meteorología Open-Meteo & FWI"
+              >
+                <Thermometer size={14} />
+                <span>Meteo</span>
+              </button>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'brigadas' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('brigadas')}
+                title="Brigadas de Respuesta"
+              >
+                <Shield size={14} />
+                <span>Brigadas</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'huaycos' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('huaycos')}
+                title="Simulador de Huaycos y Flujos de Detritos"
+                style={sidebarTab === 'huaycos' ? { borderBottom: '2px solid #38bdf8', color: '#38bdf8', background: 'rgba(56, 189, 248, 0.12)' } : {}}
+              >
+                <Waves size={14} color="#38bdf8" />
+                <span style={{ color: '#38bdf8', fontWeight: 700 }}>Huaycos</span>
+              </button>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'meteo' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('meteo')}
+                title="Meteorología y Precipitaciones Open-Meteo"
+              >
+                <CloudRain size={14} />
+                <span>Lluvias</span>
+              </button>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'incidentes' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('incidentes')}
+                title="Incidentes y Emergencias"
+              >
+                <AlertTriangle size={14} />
+                <span>Emergencias</span>
+              </button>
+              <button
+                className={`sidebar-tab-btn ${sidebarTab === 'brigadas' ? 'active' : ''}`}
+                onClick={() => setSidebarTab('brigadas')}
+                title="Brigadas de Respuesta"
+              >
+                <Shield size={14} />
+                <span>Brigadas</span>
+              </button>
+            </>
+          )}
         </div>
 
         <div className="sidebar-content">
@@ -870,6 +1064,33 @@ export const MapaPage: React.FC = () => {
                       })}
                     </div>
 
+                    {/* Botón de Visor Táctico 3D (Three.js + Copernicus DEM 30m) */}
+                    <button
+                      type="button"
+                      className="btn-admin btn-admin-primary"
+                      style={{
+                        width: '100%',
+                        marginTop: '10px',
+                        padding: '9px 10px',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        background: 'linear-gradient(135deg, #ea580c, #d97706)',
+                        border: '1px solid rgba(251, 146, 60, 0.7)',
+                        color: '#ffffff',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '7px',
+                        boxShadow: '0 4px 14px rgba(234, 88, 12, 0.35)'
+                      }}
+                      disabled={!selectedSimulacionId}
+                      onClick={() => setIs3DModalOpen(true)}
+                      title="Abrir maqueta topográfica 3D interactiva sobre DEM Copernicus 30m"
+                    >
+                      <Box size={15} />
+                      Ver Simulación en 3D (DEM Copernicus)
+                    </button>
+
                     {/* Botón de Evaluación Espacial de Viviendas */}
                     <button
                       className="btn-admin"
@@ -1081,6 +1302,468 @@ export const MapaPage: React.FC = () => {
             </div>
           )}
 
+          {/* Sidebar Content: Simulación de Huaycos (Flujos de Detritos / Post-Incendio) */}
+          {sidebarTab === 'huaycos' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: '13px', fontWeight: 700, color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <Waves size={16} /> HUAYCOS Y QUEBRADAS
+                </span>
+                <span style={{ fontSize: '10px', background: 'rgba(56, 189, 248, 0.18)', color: '#38bdf8', padding: '2px 8px', borderRadius: '4px', border: '1px solid rgba(56, 189, 248, 0.4)' }}>
+                  ANA SNIRH + DEM
+                </span>
+              </div>
+
+              {/* Historial Oficial ANA: Quebradas con Huaycos Anteriores (Sin necesidad de incendio) */}
+              <div style={{ background: 'rgba(15, 23, 42, 0.85)', border: '1px solid rgba(56, 189, 248, 0.35)', borderRadius: '8px', padding: '10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '7px' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 800, color: '#38bdf8', textTransform: 'uppercase' }}>
+                    Historial Oficial ANA (Lluvias)
+                  </span>
+                  <div style={{ display: 'flex', gap: '4px' }}>
+                    <button
+                      type="button"
+                      className="btn-admin btn-admin-outline"
+                      style={{ padding: '2px 6px', fontSize: '10px' }}
+                      onClick={() => setShowHistoricoANA((v) => !v)}
+                      title="Mostrar u ocultar puntos históricos ANA en el mapa"
+                    >
+                      {showHistoricoANA ? <Eye size={11} /> : <EyeOff size={11} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-admin btn-admin-outline"
+                      style={{ padding: '2px 6px', fontSize: '10px' }}
+                      disabled={loadingANA}
+                      onClick={async () => {
+                        setLoadingANA(true);
+                        try {
+                          const fresh = await fetchHistoricoHuaycosANA(true);
+                          if (fresh) setHistoricoANA(fresh);
+                        } finally {
+                          setLoadingANA(false);
+                        }
+                      }}
+                      title="Actualizar desde ANA SNIRH en vivo"
+                    >
+                      <RefreshCw size={11} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Sub-pestañas: Quebradas Críticas vs Huaycos Históricos */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px', marginBottom: '8px' }}>
+                  <button
+                    type="button"
+                    onClick={() => setAnaSubTab('criticas')}
+                    style={{
+                      padding: '5px 6px',
+                      fontSize: '10.5px',
+                      fontWeight: 700,
+                      borderRadius: '5px',
+                      cursor: 'pointer',
+                      background: anaSubTab === 'criticas' ? 'rgba(56, 189, 248, 0.22)' : 'rgba(255,255,255,0.04)',
+                      color: anaSubTab === 'criticas' ? '#38bdf8' : '#94a3b8',
+                      border: anaSubTab === 'criticas' ? '1px solid #38bdf8' : '1px solid rgba(255,255,255,0.08)',
+                    }}
+                  >
+                    Quebradas Críticas ({historicoANA?.total_parinacochas ?? '...'})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAnaSubTab('eventos')}
+                    style={{
+                      padding: '5px 6px',
+                      fontSize: '10.5px',
+                      fontWeight: 700,
+                      borderRadius: '5px',
+                      cursor: 'pointer',
+                      background: anaSubTab === 'eventos' ? 'rgba(6, 182, 212, 0.22)' : 'rgba(255,255,255,0.04)',
+                      color: anaSubTab === 'eventos' ? '#22d3ee' : '#94a3b8',
+                      border: anaSubTab === 'eventos' ? '1px solid #22d3ee' : '1px solid rgba(255,255,255,0.08)',
+                    }}
+                  >
+                    Huaycos Pasados ({historicoANA?.total_eventos_historicos ?? '...'})
+                  </button>
+                </div>
+
+                {loadingANA && !historicoANA ? (
+                  <div style={{ fontSize: '11px', color: '#94a3b8', textAlign: 'center', padding: '10px' }}>
+                    Consultando inventario oficial ANA SNIRH...
+                  </div>
+                ) : anaSubTab === 'criticas' ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', maxHeight: '190px', overflowY: 'auto' }}>
+                    {(historicoANA?.puntos_criticos || []).slice(0, 14).map((pc) => {
+                      const badgeCol = pc.peligro === 'Muy Alto' ? '#ef4444' : pc.peligro === 'Alto' ? '#f97316' : '#38bdf8';
+                      return (
+                        <div
+                          key={pc.id}
+                          style={{
+                            background: 'rgba(3, 7, 18, 0.65)',
+                            border: '1px solid rgba(255,255,255,0.08)',
+                            borderLeft: `3px solid ${badgeCol}`,
+                            borderRadius: '6px',
+                            padding: '6px 8px',
+                            cursor: 'pointer',
+                          }}
+                          onClick={() => {
+                            setHuaycoLat(pc.lat.toString());
+                            setHuaycoLon(pc.lon.toString());
+                            setFocusCoords([pc.lat, pc.lon]);
+                          }}
+                          title="Clic para enfocar en el mapa y cargar coordenadas al simulador"
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
+                            <strong style={{ fontSize: '11px', color: '#f8fafc' }}>{pc.nombre}</strong>
+                            <span style={{ fontSize: '9px', fontWeight: 800, color: badgeCol, textTransform: 'uppercase' }}>
+                              {pc.peligro}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: '10px', color: '#94a3b8', marginTop: '2px', display: 'flex', justifyContent: 'space-between' }}>
+                            <span>{pc.sector} ({pc.distrito})</span>
+                            <span style={{ color: '#fbbf24', fontWeight: 700 }}>
+                              {pc.recurrencia}x ({pc.periodos.slice(-2).join('/')})
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', maxHeight: '190px', overflowY: 'auto' }}>
+                    {(historicoANA?.eventos_historicos || []).slice(0, 15).map((ev) => (
+                      <div
+                        key={ev.id}
+                        style={{
+                          background: 'rgba(3, 7, 18, 0.65)',
+                          border: '1px solid rgba(255,255,255,0.08)',
+                          borderLeft: '3px solid #06b6d4',
+                          borderRadius: '6px',
+                          padding: '6px 8px',
+                          cursor: 'pointer',
+                        }}
+                        onClick={() => {
+                          setHuaycoLat(ev.lat.toString());
+                          setHuaycoLon(ev.lon.toString());
+                          setFocusCoords([ev.lat, ev.lon]);
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9.5px', color: '#22d3ee', fontWeight: 700 }}>
+                          <span>{ev.tipo_evento}</span>
+                          <span style={{ color: '#94a3b8', fontFamily: 'var(--font-mono)' }}>{ev.fecha_hora}</span>
+                        </div>
+                        <div style={{ fontSize: '10.5px', color: '#e2e8f0', marginTop: '2px', lineHeight: 1.3 }}>
+                          {ev.evento.slice(0, 110)}{ev.evento.length > 110 ? '...' : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Quebradas Críticas Preset dentro del DEM 3D Coracora */}
+              <div style={{ background: 'rgba(15, 23, 42, 0.8)', border: '1px solid var(--border-subtle)', borderRadius: '8px', padding: '10px' }}>
+                <div style={{ fontSize: '10.5px', fontWeight: 700, color: '#94a3b8', marginBottom: '6px', textTransform: 'uppercase' }}>
+                  Accesos Rápidos DEM 3D (Coracora):
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                  {[
+                    { nombre: 'Qda. Santa Bárbara — Coracora (ANA 5x)', lat: '-15.0164', lon: '-73.7760' },
+                    { nombre: 'Quebrada Coracora Norte (Ladera Alta)', lat: '-15.0045', lon: '-73.7765' },
+                    { nombre: 'Quebrada Chaviña (Histórico ANA 2022)', lat: '-14.9795', lon: '-73.8374' },
+                    { nombre: 'Quebrada Chumpi (Acceso Vial)', lat: '-15.1120', lon: '-73.7580' },
+                  ].map((q) => (
+                    <button
+                      key={q.nombre}
+                      type="button"
+                      className="btn-admin btn-admin-outline"
+                      style={{ fontSize: '11px', padding: '5px 8px', justifyContent: 'space-between' }}
+                      onClick={() => {
+                        setHuaycoLat(q.lat);
+                        setHuaycoLon(q.lon);
+                        setFocusCoords([parseFloat(q.lat), parseFloat(q.lon)]);
+                      }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                        <MapPin size={12} color="#38bdf8" /> {q.nombre}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Parámetros Hidrológicos */}
+              <div style={{ background: 'rgba(15, 23, 42, 0.8)', border: '1px solid var(--border-subtle)', borderRadius: '8px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '9px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  <div>
+                    <label style={{ fontSize: '10.5px', color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Latitud (Cabecera)</label>
+                    <input
+                      type="text"
+                      value={huaycoLat}
+                      onChange={(e) => setHuaycoLat(e.target.value)}
+                      style={{ width: '100%', background: '#0b1324', border: '1px solid var(--border-subtle)', color: '#fff', padding: '6px', borderRadius: '4px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: '10.5px', color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Longitud (Cabecera)</label>
+                    <input
+                      type="text"
+                      value={huaycoLon}
+                      onChange={(e) => setHuaycoLon(e.target.value)}
+                      style={{ width: '100%', background: '#0b1324', border: '1px solid var(--border-subtle)', color: '#fff', padding: '6px', borderRadius: '4px', fontSize: '12px', fontFamily: 'var(--font-mono)' }}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', marginBottom: '2px' }}>
+                    <span style={{ color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <CloudRain size={12} color="#38bdf8" /> Intensidad de Tormenta
+                    </span>
+                    <strong style={{ color: '#38bdf8', fontFamily: 'var(--font-mono)' }}>{huaycoLluvia} mm/h</strong>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={90}
+                    step={1}
+                    value={huaycoLluvia}
+                    onChange={(e) => setHuaycoLluvia(Number(e.target.value))}
+                    style={{ width: '100%', accentColor: '#38bdf8' }}
+                  />
+                </div>
+
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', marginBottom: '2px' }}>
+                    <span style={{ color: '#cbd5e1' }}>Lluvia Acumulada 72h (Saturación)</span>
+                    <strong style={{ color: '#fbbf24', fontFamily: 'var(--font-mono)' }}>{huaycoLluvia72h} mm</strong>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={150}
+                    step={5}
+                    value={huaycoLluvia72h}
+                    onChange={(e) => setHuaycoLluvia72h(Number(e.target.value))}
+                    style={{ width: '100%', accentColor: '#f59e0b' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ fontSize: '10.5px', color: '#94a3b8', display: 'block', marginBottom: '2px' }}>Horizonte de Descenso</label>
+                  <select
+                    value={huaycoHorizonteMin}
+                    onChange={(e) => setHuaycoHorizonteMin(Number(e.target.value))}
+                    style={{ width: '100%', background: '#0b1324', border: '1px solid var(--border-subtle)', color: '#fff', padding: '6px', borderRadius: '4px', fontSize: '12px' }}
+                  >
+                    <option value={30}>30 minutos (Alerta Inmediata)</option>
+                    <option value={60}>60 minutos (Descenso Completo)</option>
+                    <option value={90}>90 minutos (Evento Extremo)</option>
+                  </select>
+                </div>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '11px', color: '#fed7aa', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={huaycoPostIncendio}
+                    onChange={(e) => setHuaycoPostIncendio(e.target.checked)}
+                  />
+                  <span>Acoplar suelo quemado post-incendio (NASA FIRMS)</span>
+                </label>
+
+                <div style={{ fontSize: '10px', color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                  <Info size={11} /> También puedes hacer clic derecho en cualquier quebrada del mapa.
+                </div>
+
+                <button
+                  type="button"
+                  className="btn-admin btn-admin-primary"
+                  style={{
+                    width: '100%',
+                    padding: '9px',
+                    fontSize: '12px',
+                    justifyContent: 'center',
+                    background: 'linear-gradient(135deg, #0284c7, #0e7490)',
+                    borderColor: '#38bdf8',
+                  }}
+                  disabled={isSimulatingHuayco}
+                  onClick={async () => {
+                    const lat = parseFloat(huaycoLat);
+                    const lon = parseFloat(huaycoLon);
+                    if (isNaN(lat) || isNaN(lon)) {
+                      alert('Coordenadas inválidas');
+                      return;
+                    }
+                    setIsSimulatingHuayco(true);
+                    try {
+                      const res = await simularHuaycoAndino({
+                        lat,
+                        lon,
+                        lluvia_mm_h: huaycoLluvia,
+                        lluvia_previa_72h_mm: huaycoLluvia72h,
+                        horizonte_min: huaycoHorizonteMin,
+                        usar_post_incendio: huaycoPostIncendio,
+                        mesh_size: 160,
+                      });
+                      setHuaycoResult(res);
+                      setShowHuaycoLayer(true);
+                    } catch (e: any) {
+                      alert(`Error al simular huayco: ${e.message}`);
+                    } finally {
+                      setIsSimulatingHuayco(false);
+                    }
+                  }}
+                >
+                  <Waves size={14} />
+                  {isSimulatingHuayco ? 'Calculando Flujo Gravitacional...' : 'Ejecutar Simulación de Huayco'}
+                </button>
+              </div>
+
+              {/* Resultados del Huayco */}
+              {huaycoResult && (
+                huaycoResult.resumen.nivel_riesgo === 'sin_activacion' || !huaycoResult.resumen.activado ? (
+                  <div
+                    style={{
+                      background: 'rgba(16, 185, 129, 0.12)',
+                      border: '1px solid rgba(16, 185, 129, 0.45)',
+                      borderRadius: '8px',
+                      padding: '12px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '7px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontSize: '11.5px', fontWeight: 800, color: '#34d399', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                        <CheckCircle size={14} color="#10b981" /> SIN ACTIVACIÓN DE HUAYCO
+                      </span>
+                      <span style={{ fontSize: '9.5px', fontWeight: 800, padding: '2px 6px', borderRadius: '4px', background: 'rgba(16,185,129,0.2)', color: '#6ee7b7', border: '1px solid #10b981' }}>
+                        SEGURO
+                      </span>
+                    </div>
+                    <p style={{ fontSize: '11px', color: '#d1fae5', margin: 0, lineHeight: 1.4 }}>
+                      {huaycoResult.resumen.motivo_estado}
+                    </p>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', fontSize: '10.5px', paddingTop: '4px', borderTop: '1px solid rgba(16,185,129,0.25)' }}>
+                      <div style={{ background: 'rgba(3,7,18,0.5)', padding: '6px 8px', borderRadius: '6px' }}>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>UMBRAL LOCAL</div>
+                        <strong style={{ color: '#38bdf8', fontFamily: 'var(--font-mono)' }}>
+                          {huaycoResult.resumen.umbral_detonacion_mm_h} mm/h
+                        </strong>
+                      </div>
+                      <div style={{ background: 'rgba(3,7,18,0.5)', padding: '6px 8px', borderRadius: '6px' }}>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>PENDIENTE CABECERA</div>
+                        <strong style={{ color: '#e2e8f0', fontFamily: 'var(--font-mono)' }}>
+                          {huaycoResult.resumen.pendiente_cabecera_deg}°
+                        </strong>
+                      </div>
+                    </div>
+                    <div style={{ fontSize: '10px', color: '#a7f3d0' }}>
+                      Daños estimados: <strong>0 m²</strong> • Viviendas afectadas: <strong>0</strong> • Vías cortadas: <strong>0</strong>.
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ background: 'rgba(15, 23, 42, 0.88)', border: '1px solid rgba(56, 189, 248, 0.4)', borderRadius: '8px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontSize: '11.5px', fontWeight: 800, color: '#38bdf8' }}>QUEBRADA ACTIVADA</span>
+                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                        <span
+                          style={{
+                            fontSize: '10px',
+                            fontWeight: 800,
+                            padding: '2px 7px',
+                            borderRadius: '4px',
+                            textTransform: 'uppercase',
+                            background: huaycoResult.resumen.nivel_riesgo === 'critico' ? 'rgba(239,68,68,0.22)' : 'rgba(245,158,11,0.22)',
+                            color: huaycoResult.resumen.nivel_riesgo === 'critico' ? '#fca5a5' : '#fcd34d',
+                            border: `1px solid ${huaycoResult.resumen.nivel_riesgo === 'critico' ? '#ef4444' : '#f59e0b'}`,
+                          }}
+                        >
+                          {huaycoResult.resumen.nivel_riesgo}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-admin btn-admin-outline"
+                          style={{ padding: '2px 6px', fontSize: '10px' }}
+                          onClick={() => setShowHuaycoLayer((v) => !v)}
+                        >
+                          {showHuaycoLayer ? <Eye size={11} /> : <EyeOff size={11} />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ fontSize: '10.5px', color: '#bae6fd', background: 'rgba(2,132,199,0.14)', padding: '5px 8px', borderRadius: '5px', border: '1px solid rgba(56,189,248,0.25)' }}>
+                      Umbral local: <strong>{huaycoResult.resumen.umbral_detonacion_mm_h} mm/h</strong> • Exceso: <strong style={{ color: '#fb923c' }}>+{huaycoResult.resumen.exceso_lluvia_mm_h} mm/h</strong> • Pendiente: {huaycoResult.resumen.pendiente_cabecera_deg}°
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', fontSize: '11px' }}>
+                      <div style={{ background: 'rgba(3,7,18,0.6)', padding: '7px', borderRadius: '6px' }}>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>ÁREA CUBIERTA</div>
+                        <div style={{ fontSize: '13.5px', fontWeight: 800, color: '#fbbf24', fontFamily: 'var(--font-mono)' }}>
+                          {Math.round(huaycoResult.resumen.area_afectada_m2).toLocaleString('es-PE')} m²
+                        </div>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>{huaycoResult.resumen.area_afectada_ha} ha</div>
+                      </div>
+                      <div style={{ background: 'rgba(3,7,18,0.6)', padding: '7px', borderRadius: '6px' }}>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>RECORRIDO / VEL.</div>
+                        <div style={{ fontSize: '13.5px', fontWeight: 800, color: '#38bdf8', fontFamily: 'var(--font-mono)' }}>
+                          {Math.round(huaycoResult.resumen.distancia_recorrida_m).toLocaleString('es-PE')} m
+                        </div>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>
+                          Máx {huaycoResult.resumen.velocidad_max_m_s} m/s • {huaycoResult.resumen.profundidad_max_m} m alto
+                        </div>
+                      </div>
+                      <div style={{ background: 'rgba(3,7,18,0.6)', padding: '7px', borderRadius: '6px' }}>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>DESPRENDIMIENTO</div>
+                        <div style={{ fontSize: '13px', fontWeight: 800, color: '#fb923c', fontFamily: 'var(--font-mono)' }}>
+                          -{huaycoResult.resumen.profundidad_desprendimiento_max_m ?? 0} m suelo
+                        </div>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>
+                          {Math.round(huaycoResult.resumen.volumen_desprendido_m3 ?? 0).toLocaleString('es-PE')} m³ • {huaycoResult.resumen.factor_post_incendio}x
+                        </div>
+                      </div>
+                      <div style={{ background: 'rgba(3,7,18,0.6)', padding: '7px', borderRadius: '6px' }}>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>EXPOSICIÓN</div>
+                        <div style={{ fontSize: '13px', fontWeight: 800, color: huaycoResult.resumen.viviendas_en_riesgo > 0 ? '#ef4444' : '#10b981' }}>
+                          {huaycoResult.resumen.viviendas_en_riesgo} viviendas
+                        </div>
+                        <div style={{ fontSize: '9.5px', color: '#94a3b8' }}>
+                          {huaycoResult.resumen.carreteras_cortadas.length} vías cortadas
+                        </div>
+                      </div>
+                    </div>
+
+                    {huaycoResult.resumen.carreteras_cortadas.length > 0 && (
+                      <div style={{ fontSize: '10.5px', color: '#fcd34d', background: 'rgba(217,119,6,0.14)', border: '1px solid rgba(245,158,11,0.35)', borderRadius: '6px', padding: '6px 8px' }}>
+                        <strong>Vías en riesgo de corte:</strong>{' '}
+                        {huaycoResult.resumen.carreteras_cortadas.map((c) => c.nombre).slice(0, 3).join(', ')}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="btn-admin btn-admin-primary"
+                      style={{
+                        width: '100%',
+                        padding: '9px',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        justifyContent: 'center',
+                        background: 'linear-gradient(135deg, #0284c7, #d97706)',
+                        border: '1px solid rgba(56, 189, 248, 0.7)',
+                        boxShadow: '0 4px 14px rgba(2, 132, 199, 0.35)',
+                      }}
+                      onClick={() => setIsHuayco3DOpen(true)}
+                    >
+                      <Box size={15} />
+                      Ver Huayco en 3D (DEM Copernicus)
+                    </button>
+                  </div>
+                )
+              )}
+            </div>
+          )}
+
           {/* Sidebar Content: Brigadas */}
           {sidebarTab === 'brigadas' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -1125,6 +1808,22 @@ export const MapaPage: React.FC = () => {
           )}
         </div>
       </aside>
+
+      {/* Visor Táctico 3D de Propagación Andina (Three.js WebGL) */}
+      {selectedSimulacionId !== null && (
+        <FireSimulation3DModal
+          simulacionId={selectedSimulacionId}
+          isOpen={is3DModalOpen}
+          onClose={() => setIs3DModalOpen(false)}
+        />
+      )}
+
+      {/* Visor Táctico 3D de Huaycos / Flujos de Detritos (Three.js WebGL) */}
+      <HuaycoSimulation3DModal
+        data={huaycoResult?.terreno_3d || null}
+        isOpen={isHuayco3DOpen}
+        onClose={() => setIsHuayco3DOpen(false)}
+      />
     </div>
   );
 };

@@ -1,7 +1,12 @@
 import json
 import os
+import shutil
+import subprocess
+import tempfile
+from django.http import HttpResponse
 from rest_framework import viewsets, permissions
 from rest_framework.decorators import action
+from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.response import Response
 from django.contrib.gis.geos import Point
 from .models import (
@@ -247,6 +252,92 @@ class SimulacionPropagacionViewSet(viewsets.ModelViewSet):
         }
         return Response(fc)
 
+    @action(detail=True, methods=['get'])
+    def terreno_3d(self, request, pk=None):
+        """
+        Retorna la malla topográfica 3D real (Copernicus DEM 30m), clasificación de
+        combustibles/cortafuegos (vías, ríos, bofedales), matriz continua de tiempos de
+        arribo del fuego (minutos) y viviendas rurales para visualización WebGL/Three.js.
+        """
+        simulacion = self.get_object()
+        try:
+            mesh_size = int(request.query_params.get('mesh_size', 160))
+        except (TypeError, ValueError):
+            mesh_size = 160
+
+        from .services import generar_terreno_3d_simulacion
+        try:
+            datos_3d = generar_terreno_3d_simulacion(simulacion, mesh_size=mesh_size)
+            return Response(datos_3d)
+        except Exception as exc:
+            return Response(
+                {"error": f"Error al generar malla topográfica 3D: {str(exc)}"},
+                status=500,
+            )
+
+    @action(detail=False, methods=['post'], parser_classes=[MultiPartParser, FormParser])
+    def convertir_video_mp4(self, request):
+        """
+        Transcodifica un clip grabado desde WebGL MediaRecorder (WebM o fMP4)
+        a un archivo MP4 H.264 (yuv420p, +faststart, dimensiones pares) 100% compatible
+        con WhatsApp, iOS, Android y PowerPoint.
+        """
+        archivo = request.FILES.get('video')
+        if not archivo:
+            return Response({"error": "No se recibió el archivo de video."}, status=400)
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return Response({"error": "ffmpeg no está instalado en el servidor."}, status=503)
+
+        in_path = None
+        out_path = None
+        try:
+            ext = os.path.splitext(archivo.name or '')[1] or '.webm'
+            with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as f_in:
+                for chunk in archivo.chunks():
+                    f_in.write(chunk)
+                in_path = f_in.name
+
+            out_path = in_path + ".whatsapp.mp4"
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i", in_path,
+                "-c:v", "libx264",
+                "-profile:v", "main",
+                "-level", "4.0",
+                "-pix_fmt", "yuv420p",
+                "-r", "30",
+                "-crf", "21",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-movflags", "+faststart",
+                "-an",
+                out_path,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if proc.returncode != 0 or not os.path.exists(out_path):
+                return Response(
+                    {"error": f"Error al convertir video con ffmpeg: {proc.stderr[-300:]}"},
+                    status=500,
+                )
+
+            with open(out_path, "rb") as f_out:
+                mp4_bytes = f_out.read()
+
+            resp = HttpResponse(mp4_bytes, content_type="video/mp4")
+            resp["Content-Disposition"] = 'attachment; filename="willai-simulacion-3d.mp4"'
+            return resp
+        except Exception as exc:
+            return Response({"error": f"Error en transcodificación MP4: {str(exc)}"}, status=500)
+        finally:
+            for p in (in_path, out_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
     @action(detail=False, methods=['get'])
     def reporte_validacion_dnbr(self, request):
         """
@@ -307,5 +398,263 @@ class SimulacionPropagacionViewSet(viewsets.ModelViewSet):
         calibrador = CalibradorFWI(dias=180)
         rep = calibrador.calibrar(guardar_artefacto=True)
         return Response(rep)
+
+
+class HuaycoViewSet(viewsets.ViewSet):
+    """
+    Simulador físico de Huaycos (Flujos de Detritos / Post-Incendio) en quebradas
+    de Coracora y Parinacochas sobre Copernicus DEM 30m + Open-Meteo + NASA FIRMS.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    QUEBRADAS_PRESET = [
+        {
+            "id": "santa_barbara_coracora",
+            "nombre": "Quebrada Santa Bárbara — Coracora (ANA Crítica)",
+            "lat": -15.0164,
+            "lon": -73.7760,
+            "descripcion": "Punto crítico oficial ANA recurrente (2019–2024) en sector Ccochapata / Coracora.",
+        },
+        {
+            "id": "coracora_norte",
+            "nombre": "Quebrada Coracora Norte (Ladera Alta)",
+            "lat": -15.0045,
+            "lon": -73.7765,
+            "descripcion": "Cabecera empinada con drenaje directo hacia zona urbana norte de Coracora.",
+        },
+        {
+            "id": "chavina_deslizamiento",
+            "nombre": "Quebrada Chaviña (Histórico ANA 2022)",
+            "lat": -14.9795,
+            "lon": -73.8374,
+            "descripcion": "Zona de deslizamientos por lluvias intensas registrados por ANA en marzo 2022.",
+        },
+        {
+            "id": "chumpi_ladera",
+            "nombre": "Quebrada Chumpi — Acceso Vial",
+            "lat": -15.1120,
+            "lon": -73.7580,
+            "descripcion": "Pendiente pronunciada con cruce sobre red vial departamental.",
+        },
+    ]
+
+    _CACHE_ANA = {"ts": 0.0, "data": None}
+
+    @action(detail=False, methods=['get'])
+    def quebradas_criticas(self, request):
+        return Response({"quebradas": self.QUEBRADAS_PRESET})
+
+    @action(detail=False, methods=['get'])
+    def historico_ana(self, request):
+        """
+        Consulta en vivo (con caché de 15 min) los servicios geoespaciales oficiales de la
+        Autoridad Nacional del Agua (ANA - SNIRH) para Parinacochas y su entorno:
+        1. Puntos Críticos de Quebradas / Ríos (FeatureServer/125).
+        2. Eventos Históricos de Emergencias Hídricas: Huaycos y Deslizamientos (FeatureServer/107).
+        """
+        import time
+        import urllib.request
+
+        ahora = time.time()
+        refrescar = request.query_params.get('refresco') in ['1', 'true', 'True']
+        if not refrescar and self._CACHE_ANA["data"] and (ahora - self._CACHE_ANA["ts"]) < 900:
+            return Response(self._CACHE_ANA["data"])
+
+        bbox = "-74.30,-15.65,-72.85,-14.50"
+        url_pc = (
+            "https://geosnirh.ana.gob.pe/server/rest/services/P%C3%BAblico/PuntosCriticos/FeatureServer/125/query"
+            f"?where=1%3D1&geometry={bbox}&geometryType=esriGeometryEnvelope&inSR=4326"
+            "&spatialRel=esriSpatialRelIntersects&outFields=*&outSR=4326&f=json"
+        )
+        url_ev = (
+            "https://geosnirh.ana.gob.pe/server/rest/services/P%C3%BAblico/EventosEmergenciasHidricas/FeatureServer/107/query"
+            f"?where=1%3D1&geometry={bbox}&geometryType=esriGeometryEnvelope&inSR=4326"
+            "&spatialRel=esriSpatialRelIntersects&outFields=*&outSR=4326&f=json"
+        )
+
+        # Cobertura del DEM local Copernicus 30m de Coracora
+        dem_w, dem_s, dem_e, dem_n = -74.0021, -15.2526, -73.5469, -14.7976
+        peligro_rank = {"Muy Alto": 4, "Alto": 3, "Medio": 2, "Bajo": 1}
+
+        puntos_agrupados = {}
+        try:
+            req_pc = urllib.request.Request(url_pc, headers={"User-Agent": "WillAI-Parinacochas/1.0"})
+            raw_pc = json.loads(urllib.request.urlopen(req_pc, timeout=12).read().decode("utf-8"))
+            for feat in raw_pc.get("features", []):
+                a = feat.get("attributes") or {}
+                g = feat.get("geometry") or {}
+                lat = g.get("y")
+                lon = g.get("x")
+                if lat is None or lon is None:
+                    continue
+
+                prov = (a.get("Provincia") or "").strip()
+                dist = (a.get("Distrito") or "").strip()
+                tipo = (a.get("Tipo") or "Quebrada").strip()
+                nombre_rio = (a.get("Rio_QDA") or "Quebrada sin nombre").strip()
+                nombre_rio = nombre_rio.replace("Qda.", "").replace("QDA.", "").strip()
+                sector = (a.get("Sector") or dist or "Sector Rural").strip()
+                peligro = (a.get("Peligro") or "Sin Especificar").strip()
+                periodo = a.get("Periodo")
+                enlace = (a.get("Enlace") or "").strip()
+                actividad = (a.get("ACTIVIDAD") or "").strip()
+
+                es_parinacochas = "parinacochas" in prov.lower()
+                # Agrupar registros multi-año de la misma quebrada/sector para evitar pines encimados
+                clave = f"{nombre_rio.lower()}|{dist.lower()}|{round(float(lat), 2)}|{round(float(lon), 2)}"
+                if clave not in puntos_agrupados:
+                    puntos_agrupados[clave] = {
+                        "id": f"ANA-PC-{a.get('OBJECTID')}",
+                        "tipo": tipo,
+                        "nombre": f"{tipo} {nombre_rio}" if not nombre_rio.lower().startswith(tipo.lower()) else nombre_rio,
+                        "provincia": prov or "Parinacochas",
+                        "distrito": dist or "Coracora",
+                        "sector": sector,
+                        "cuenca": (a.get("Nombre_UH5") or "Cuenca Andina").strip(),
+                        "peligro": peligro,
+                        "periodos": [int(periodo)] if periodo else [],
+                        "recurrencia": 1,
+                        "actividad": actividad,
+                        "viviendas_referencia": int(a.get("Viviendas") or 0),
+                        "familias_referencia": int(a.get("Familias") or 0),
+                        "enlace_ficha_pdf": enlace,
+                        "lat": round(float(lat), 6),
+                        "lon": round(float(lon), 6),
+                        "es_parinacochas": es_parinacochas,
+                        "dentro_dem_3d": (dem_w <= float(lon) <= dem_e) and (dem_s <= float(lat) <= dem_n),
+                    }
+                else:
+                    entry = puntos_agrupados[clave]
+                    entry["recurrencia"] += 1
+                    if periodo and int(periodo) not in entry["periodos"]:
+                        entry["periodos"].append(int(periodo))
+                    if peligro_rank.get(peligro, 0) > peligro_rank.get(entry["peligro"], 0):
+                        entry["peligro"] = peligro
+                    if enlace and (not entry["enlace_ficha_pdf"] or (periodo and int(periodo) >= max(entry["periodos"]))):
+                        entry["enlace_ficha_pdf"] = enlace
+                    if actividad and len(actividad) > len(entry["actividad"]):
+                        entry["actividad"] = actividad
+        except Exception:
+            pass
+
+        puntos_criticos = list(puntos_agrupados.values())
+        for pc in puntos_criticos:
+            pc["periodos"].sort()
+        puntos_criticos.sort(
+            key=lambda x: (
+                not x["es_parinacochas"],
+                not x["dentro_dem_3d"],
+                -peligro_rank.get(x["peligro"], 0),
+                -x["recurrencia"],
+            )
+        )
+
+        eventos_historicos = []
+        try:
+            req_ev = urllib.request.Request(url_ev, headers={"User-Agent": "WillAI-Parinacochas/1.0"})
+            raw_ev = json.loads(urllib.request.urlopen(req_ev, timeout=12).read().decode("utf-8"))
+            for feat in raw_ev.get("features", []):
+                a = feat.get("attributes") or {}
+                g = feat.get("geometry") or {}
+                lat = g.get("y")
+                lon = g.get("x")
+                if lat is None or lon is None:
+                    continue
+                tipo_ev = (a.get("TipoEvento") or "").strip()
+                # Excluir heladas/descensos de temperatura: conservar solo huaycos, deslizamientos, inundaciones y lluvias
+                if "temperatura" in tipo_ev.lower() or "helada" in (a.get("Evento") or "").lower():
+                    continue
+                eventos_historicos.append({
+                    "id": f"ANA-EV-{a.get('ID_EEH') or a.get('OBJECTID')}",
+                    "tipo_evento": tipo_ev or "Flujo / Huayco",
+                    "fecha_hora": (a.get("FechaHora") or "").strip(),
+                    "evento": (a.get("Evento") or "").strip(),
+                    "afectacion": (a.get("Afectacion") or "").strip(),
+                    "unidad_hidrografica": (a.get("unidad_hidrografica") or "").strip(),
+                    "lat": round(float(lat), 6),
+                    "lon": round(float(lon), 6),
+                    "dentro_dem_3d": (dem_w <= float(lon) <= dem_e) and (dem_s <= float(lat) <= dem_n),
+                })
+        except Exception:
+            pass
+
+        payload = {
+            "fuente": "ANA Perú — SNIRH (Puntos Críticos + Emergencias Hídricas Oficiales)",
+            "total_puntos_criticos": len(puntos_criticos),
+            "total_parinacochas": sum(1 for p in puntos_criticos if p["es_parinacochas"]),
+            "total_eventos_historicos": len(eventos_historicos),
+            "puntos_criticos": puntos_criticos,
+            "eventos_historicos": eventos_historicos,
+        }
+        self._CACHE_ANA["ts"] = ahora
+        self._CACHE_ANA["data"] = payload
+        return Response(payload)
+
+    @action(detail=False, methods=['post'])
+    def simular(self, request):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .motor_huaycos import SimuladorHuaycoAndino
+
+        data = request.data or {}
+        lat = float(data.get('lat', -15.0045))
+        lon = float(data.get('lon', -73.7765))
+        lluvia_mm_h = float(data.get('lluvia_mm_h', 40.0))
+        lluvia_previa_72h_mm = float(data.get('lluvia_previa_72h_mm', 60.0))
+        horizonte_min = int(data.get('horizonte_min', 60))
+        mesh_size = int(data.get('mesh_size', 160))
+        usar_post_incendio = bool(data.get('usar_post_incendio', True))
+
+        focos_cercanos = 0
+        factor_post_incendio = 1.0
+
+        if usar_post_incendio:
+            try:
+                from apps.firms.models import DeteccionSatelital
+                hace_180d = timezone.now() - timedelta(days=180)
+                delta_deg = 0.04  # ~4.4 km alrededor de la cabecera
+                focos_cercanos = DeteccionSatelital.objects.filter(
+                    fecha_observacion__gte=hace_180d,
+                    latitud__gte=lat - delta_deg,
+                    latitud__lte=lat + delta_deg,
+                    longitud__gte=lon - delta_deg,
+                    longitud__lte=lon + delta_deg,
+                ).count()
+                if focos_cercanos > 0:
+                    factor_post_incendio = min(1.65, 1.15 + 0.04 * min(focos_cercanos, 12))
+                else:
+                    # Permite también override manual o suelo semi-degradado
+                    factor_post_incendio = float(data.get('factor_post_incendio', 1.15))
+            except Exception:
+                factor_post_incendio = float(data.get('factor_post_incendio', 1.15))
+
+        if 'factor_post_incendio' in data and data.get('factor_post_incendio') is not None:
+            try:
+                override_f = float(data.get('factor_post_incendio'))
+                if override_f >= 1.0:
+                    factor_post_incendio = override_f
+            except (TypeError, ValueError):
+                pass
+
+        try:
+            sim = SimuladorHuaycoAndino(
+                lat=lat,
+                lon=lon,
+                lluvia_mm_h=lluvia_mm_h,
+                lluvia_previa_72h_mm=lluvia_previa_72h_mm,
+                horizonte_min=horizonte_min,
+                factor_post_incendio=factor_post_incendio,
+            )
+            resultado = sim.simular_completo(
+                mesh_size=mesh_size,
+                focos_firms_cercanos=focos_cercanos,
+            )
+            return Response(resultado)
+        except Exception as exc:
+            return Response(
+                {"error": f"Error al ejecutar simulación de huayco: {str(exc)}"},
+                status=500,
+            )
+
 
 

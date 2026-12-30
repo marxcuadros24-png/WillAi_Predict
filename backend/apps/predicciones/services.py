@@ -255,3 +255,184 @@ def ejecutar_simulacion_propagacion(simulacion_id: int) -> Dict[str, Any]:
             "id_simulacion": simulacion_id,
             "error": str(e),
         }
+
+
+def generar_terreno_3d_simulacion(simulacion: SimulacionPropagacion, mesh_size: int = 120) -> Dict[str, Any]:
+    """
+    Genera el payload de terreno 3D (DEM Copernicus, cobertura/cortafuegos, tiempos de arribo
+    continuos minuto a minuto y viviendas rurales proyectadas sobre la malla) para la simulación dada.
+    """
+    import os
+    import json
+    import numpy as np
+    from django.conf import settings
+    from rasterio.warp import transform as warp_transform
+
+    punto = simulacion.punto_ignicion
+    lat = float(punto.y)
+    lon = float(punto.x)
+    params = simulacion.parametros_entrada or {}
+
+    viento_kmh = params.get('viento_kmh')
+    dir_viento = params.get('dir_viento_grados')
+    if viento_kmh is None or dir_viento is None:
+        obs = ObservacionMeteorologica.objects.order_by('-observada_en').first()
+        if obs:
+            viento_kmh = float(obs.viento_kmh if obs.viento_kmh is not None else 15.0)
+            dir_viento = float(obs.direccion_viento_grados if obs.direccion_viento_grados is not None else 270.0)
+        else:
+            viento_kmh = 15.0
+            dir_viento = 270.0
+    else:
+        viento_kmh = float(viento_kmh)
+        dir_viento = float(dir_viento)
+
+    ffmc = params.get('ffmc')
+    if ffmc is None:
+        from .models import Prediccion
+        pred_fwi = Prediccion.objects.filter(
+            ejecucion__modelo__nombre__icontains="FWI"
+        ).order_by('-creada_en').first()
+        if pred_fwi and pred_fwi.incertidumbre and 'ffmc' in pred_fwi.incertidumbre:
+            ffmc = float(pred_fwi.incertidumbre['ffmc'])
+        else:
+            ffmc = 85.0
+    else:
+        ffmc = float(ffmc)
+
+    dem_path = params.get('ruta_dem') or params.get('dem_path')
+    if not dem_path or not os.path.exists(dem_path):
+        for ruta in [
+            settings.BASE_DIR / 'data' / 'coracora_dem_utm18s.tif',
+            settings.BASE_DIR.parent / 'data' / 'coracora_dem_utm18s.tif',
+        ]:
+            if ruta.exists():
+                dem_path = str(ruta.resolve())
+                break
+
+    combustible_path = params.get('ruta_combustible') or params.get('combustible_path')
+    if not combustible_path or not os.path.exists(combustible_path):
+        for ruta in [
+            settings.BASE_DIR / 'data' / 'coracora_combustible_utm18s.tif',
+            settings.BASE_DIR.parent / 'data' / 'coracora_combustible_utm18s.tif',
+        ]:
+            if ruta.exists():
+                combustible_path = str(ruta.resolve())
+                break
+
+    resolucion_m = float(params.get('resolucion_m', 30.0))
+    grid_size = int(params.get('grid_size', 300))
+    ensamble_viento = bool(params.get('ensamble_viento', False))
+    delta_viento = float(params.get('delta_viento_grados', 15.0))
+
+    alfa_r0 = params.get('alfa_r0')
+    alfa_viento = params.get('alfa_viento')
+    alfa_pendiente = params.get('alfa_pendiente')
+    if alfa_r0 is None or alfa_viento is None or alfa_pendiente is None:
+        artefacto_3fold = settings.BASE_DIR / 'apps' / 'predicciones' / 'artefactos' / 'calibracion_lofo_3fold.json'
+        if artefacto_3fold.exists():
+            try:
+                with open(artefacto_3fold, 'r', encoding='utf-8') as f_art:
+                    opt_rec = json.load(f_art).get('multiplicadores_optimos_recomendados', {})
+                    if alfa_r0 is None:
+                        alfa_r0 = opt_rec.get('alfa_r0', 0.495)
+                    if alfa_viento is None:
+                        alfa_viento = opt_rec.get('alfa_viento', 0.762)
+                    if alfa_pendiente is None:
+                        alfa_pendiente = opt_rec.get('alfa_pendiente', 1.0)
+            except Exception:
+                pass
+    alfa_r0 = float(alfa_r0 if alfa_r0 is not None else 0.495)
+    alfa_viento = float(alfa_viento if alfa_viento is not None else 0.762)
+    alfa_pendiente = float(alfa_pendiente if alfa_pendiente is not None else 1.0)
+
+    simulador = SimuladorElipticoAndino(
+        lat=lat,
+        lon=lon,
+        viento_kmh=viento_kmh,
+        dir_viento_grados=dir_viento,
+        ffmc=ffmc,
+        resolucion_m=resolucion_m,
+        grid_size=grid_size,
+        dem_path=dem_path,
+        combustible_path=combustible_path,
+        alfa_r0=alfa_r0,
+        alfa_viento=alfa_viento,
+        alfa_pendiente=alfa_pendiente,
+        ensamble_viento=ensamble_viento,
+        delta_viento_grados=delta_viento,
+    )
+
+    horizonte_horas = max(1, int(simulacion.horizonte_horas))
+    malla = simulador.generar_malla_3d(
+        horizonte_horas=horizonte_horas,
+        mesh_size=max(40, min(180, int(mesh_size))),
+        ensamble_viento=ensamble_viento,
+    )
+
+    crop_meta = malla.pop("_crop_meta", {})
+    bounds = malla["bounds_wgs84"]
+
+    # Proyectar viviendas rurales activas dentro del recorte topográfico 3D
+    viviendas_3d = []
+    try:
+        from apps.meteorologia.models import Vivienda
+        qs_viv = Vivienda.objects.select_related('comunidad').filter(
+            activa=True,
+            latitud__gte=bounds["south"],
+            latitud__lte=bounds["north"],
+            longitud__gte=bounds["west"],
+            longitud__lte=bounds["east"],
+        )[:60]
+
+        crop_size = crop_meta.get("crop_size", 120)
+        x_min = crop_meta.get("x_min", 0.0)
+        y_max = crop_meta.get("y_max", 0.0)
+        dem_crop = crop_meta.get("dem_crop")
+        tiempo_crop = crop_meta.get("tiempo_arribo_crop")
+        max_min = horizonte_horas * 60.0
+
+        for viv in qs_viv:
+            v_lat = float(viv.latitud)
+            v_lon = float(viv.longitud)
+            vxs, vys = warp_transform('EPSG:4326', 'EPSG:32718', [v_lon], [v_lat])
+            col_f = (vxs[0] - x_min) / resolucion_m
+            row_f = (y_max - vys[0]) / resolucion_m
+            if 0 <= col_f < crop_size and 0 <= row_f < crop_size:
+                ci = int(min(crop_size - 1, max(0, round(col_f))))
+                ri = int(min(crop_size - 1, max(0, round(row_f))))
+                elev_v = float(dem_crop[ri, ci]) if dem_crop is not None else malla["min_elev_m"]
+
+                # Evaluar impacto directo o cercanía crítica (radio de 3 celdas = 90m)
+                tiempo_imp = None
+                if tiempo_crop is not None:
+                    r0_w = max(0, ri - 3)
+                    r1_w = min(crop_size, ri + 4)
+                    c0_w = max(0, ci - 3)
+                    c1_w = min(crop_size, ci + 4)
+                    sub_t = tiempo_crop[r0_w:r1_w, c0_w:c1_w]
+                    t_min_local = float(np.min(sub_t))
+                    if np.isfinite(t_min_local) and t_min_local <= max_min:
+                        tiempo_imp = round(t_min_local, 1)
+
+                viviendas_3d.append({
+                    "id": viv.id_vivienda,
+                    "codigo": viv.codigo or f"VIV-{viv.id_vivienda}",
+                    "referencia": viv.referencia or "Vivienda rural",
+                    "comunidad": viv.comunidad.nombre if viv.comunidad else "Coracora",
+                    "habitantes": int(viv.habitantes or 4),
+                    "material": viv.material_predominante or "adobe_teja",
+                    "norm_x": round(col_f / float(max(1, crop_size - 1)), 5),
+                    "norm_z": round(row_f / float(max(1, crop_size - 1)), 5),
+                    "elev_m": round(elev_v, 1),
+                    "tiempo_impacto_min": tiempo_imp,
+                    "en_riesgo": tiempo_imp is not None,
+                })
+    except Exception as exc:
+        logger.warning(f"No se pudieron proyectar viviendas en 3D para simulación #{simulacion.id_simulacion}: {exc}")
+
+    malla["simulacion_id"] = simulacion.id_simulacion
+    malla["estado"] = simulacion.estado
+    malla["modelo"] = simulacion.modelo_motor.nombre if simulacion.modelo_motor else "CA_ELIPTICO_ANDINO_V1"
+    malla["viviendas"] = viviendas_3d
+    return malla

@@ -14,6 +14,9 @@ import type {
   CuadroHonorData,
   SimulacionPropagacionItem,
   SimulacionGeoJSON,
+  SimulacionTerreno3D,
+  SimulacionHuaycoResponse,
+  HistoricoHuaycosANAResponse,
   IncidentePublico,
   EstadisticasPublicas,
   DistritoPublico,
@@ -859,6 +862,68 @@ export async function fetchSimulacionGeoJSON(simulacionId: number): Promise<Simu
     return await res.json();
   } catch (err) {
     console.warn(`Error al consultar GeoJSON de simulación #${simulacionId}:`, err);
+    return null;
+  }
+}
+
+/**
+ * Consulta la malla topográfica 3D real (DEM Copernicus 30m, cortafuegos,
+ * matriz continua de tiempos de arribo y viviendas rurales) para visualización Three.js.
+ */
+export async function fetchSimulacionTerreno3D(
+  simulacionId: number,
+  meshSize: number = 160
+): Promise<SimulacionTerreno3D> {
+  const res = await fetch(
+    `${API_BASE}/predicciones/simulaciones/${simulacionId}/terreno_3d/?mesh_size=${meshSize}&_t=${Date.now()}`
+  );
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Error al cargar terreno 3D (HTTP ${res.status})`);
+  }
+  return await res.json();
+}
+
+/**
+ * Ejecuta el simulador físico de Huaycos (flujos de detritos / post-incendio)
+ * retornando zonas GeoJSON 2D y malla topográfica 3D focalizada en una sola llamada.
+ */
+export async function simularHuaycoAndino(payload: {
+  lat: number;
+  lon: number;
+  lluvia_mm_h: number;
+  lluvia_previa_72h_mm: number;
+  horizonte_min: number;
+  usar_post_incendio?: boolean;
+  mesh_size?: number;
+}): Promise<SimulacionHuaycoResponse> {
+  const res = await fetch(`${API_BASE}/predicciones/huaycos/simular/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Error al simular huayco (HTTP ${res.status})`);
+  }
+  return await res.json();
+}
+
+/**
+ * Consulta el historial oficial en vivo de ANA Perú (SNIRH):
+ * Puntos Críticos de quebradas y Eventos Históricos de Huaycos / Deslizamientos en Parinacochas.
+ */
+export async function fetchHistoricoHuaycosANA(
+  refresco: boolean = false
+): Promise<HistoricoHuaycosANAResponse | null> {
+  try {
+    const res = await fetch(
+      `${API_BASE}/predicciones/huaycos/historico_ana/?refresco=${refresco ? '1' : '0'}&_t=${Date.now()}`
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    console.warn('Error al consultar historial ANA de huaycos:', err);
     return null;
   }
 }

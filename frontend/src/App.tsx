@@ -94,7 +94,7 @@ export const App: React.FC = () => {
   });
 
   // Sidebar sub-tab when on '/mapa'
-  const [sidebarTab, setSidebarTab] = useState<'incidentes' | 'firms' | 'riesgo' | 'simulacion' | 'meteo' | 'brigadas'>('incidentes');
+  const [sidebarTab, setSidebarTab] = useState<'incidentes' | 'firms' | 'riesgo' | 'simulacion' | 'huaycos' | 'meteo' | 'brigadas'>('incidentes');
   const [selectedIncidente, setSelectedIncidente] = useState<Incidente | null>(null);
 
   // Layer toggles on map

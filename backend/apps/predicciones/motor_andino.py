@@ -96,6 +96,12 @@ class SimuladorElipticoAndino:
         path_combustible_efectivo = combustible_path or ruta_combustible
         self.combustible = self._obtener_grilla_combustible(combustible_array, path_combustible_efectivo)
 
+        # Máscaras separadas y geometrías vectoriales para visualización 3D de cortafuegos físicos
+        self.mascara_vias = np.zeros((self.grid_size, self.grid_size), dtype=np.uint8)
+        self.mascara_rios = np.zeros((self.grid_size, self.grid_size), dtype=np.uint8)
+        self._vias_geoms_utm = []
+        self._rios_geoms_utm = []
+
         # Aplicar cortafuegos físicos y naturales (carreteras, trochas carrozables y ríos)
         self._aplicar_cortafuegos_en_combustible()
 
@@ -214,15 +220,32 @@ class SimuladorElipticoAndino:
             bbox_wgs = box(min(lons_c), min(lats_c), max(lons_c), max(lats_c))
 
             shapes_to_burn = []
+            shapes_vias = []
+            shapes_rios = []
+
+            base_dirs = [""]
+            try:
+                from django.conf import settings as dj_settings
+                if getattr(dj_settings, "BASE_DIR", None):
+                    base_dirs.append(str(dj_settings.BASE_DIR))
+                    base_dirs.append(str(dj_settings.BASE_DIR.parent))
+            except Exception:
+                pass
 
             # 1. Carreteras y Trochas Carrozables
-            posibles_vias = [
+            rel_vias = [
                 "data/carreteras_parinacochas.geojson",
                 "../data/carreteras_parinacochas.geojson",
                 "../../data/carreteras_parinacochas.geojson",
                 "../frontend/public/data/carreteras_parinacochas.geojson",
                 "../../frontend/public/data/carreteras_parinacochas.geojson",
+                "frontend/public/data/carreteras_parinacochas.geojson",
             ]
+            posibles_vias = []
+            for bd in base_dirs:
+                for rv in rel_vias:
+                    posibles_vias.append(os.path.join(bd, rv) if bd else rv)
+
             for p in posibles_vias:
                 if os.path.exists(p):
                     with open(p, "r", encoding="utf-8") as f:
@@ -237,6 +260,7 @@ class SimuladorElipticoAndino:
                             if not bbox_utm.intersects(g_utm):
                                 continue
                             cat = feat.get("properties", {}).get("categoria", "")
+                            nombre_via = feat.get("properties", {}).get("nombre") or feat.get("properties", {}).get("codigo") or "Vía"
                             # Nacional / Departamental: vía ancha
                             if cat in ["Nacional", "Departamental"]:
                                 r0_val = 0.01
@@ -244,18 +268,26 @@ class SimuladorElipticoAndino:
                             else:
                                 r0_val = 0.04
                             shapes_to_burn.append((g_utm, r0_val))
+                            shapes_vias.append((g_utm, 1))
+                            self._vias_geoms_utm.append((g_utm, nombre_via, cat or "Trocha"))
                         except Exception:
                             continue
                     break
 
             # 2. Red Hidrográfica (Ríos y Quebradas)
-            posibles_rios = [
+            rel_rios = [
                 "data/rios_parinacochas.geojson",
                 "../data/rios_parinacochas.geojson",
                 "../../data/rios_parinacochas.geojson",
                 "../frontend/public/data/rios_parinacochas.geojson",
                 "../../frontend/public/data/rios_parinacochas.geojson",
+                "frontend/public/data/rios_parinacochas.geojson",
             ]
+            posibles_rios = []
+            for bd in base_dirs:
+                for rr in rel_rios:
+                    posibles_rios.append(os.path.join(bd, rr) if bd else rr)
+
             for p in posibles_rios:
                 if os.path.exists(p):
                     with open(p, "r", encoding="utf-8") as f:
@@ -270,8 +302,11 @@ class SimuladorElipticoAndino:
                             if not bbox_utm.intersects(g_utm):
                                 continue
                             tipo = feat.get("properties", {}).get("tipo", "")
+                            nombre_rio = feat.get("properties", {}).get("nombre") or "Río / Quebrada"
                             r0_val = 0.005 if tipo == "Río" else 0.04
                             shapes_to_burn.append((g_utm, r0_val))
+                            shapes_rios.append((g_utm, 1))
+                            self._rios_geoms_utm.append((g_utm, nombre_rio, tipo or "Quebrada"))
                         except Exception:
                             continue
                     break
@@ -287,6 +322,26 @@ class SimuladorElipticoAndino:
                 )
                 mask = (burned > 0.0)
                 self.combustible[mask] = np.minimum(self.combustible[mask], burned[mask])
+
+            if shapes_vias:
+                self.mascara_vias = rasterize(
+                    shapes_vias,
+                    out_shape=(self.grid_size, self.grid_size),
+                    transform=self.affine_transform,
+                    all_touched=True,
+                    fill=0,
+                    dtype=np.uint8
+                )
+
+            if shapes_rios:
+                self.mascara_rios = rasterize(
+                    shapes_rios,
+                    out_shape=(self.grid_size, self.grid_size),
+                    transform=self.affine_transform,
+                    all_touched=True,
+                    fill=0,
+                    dtype=np.uint8
+                )
 
         except Exception:
             pass
@@ -483,3 +538,264 @@ class SimuladorElipticoAndino:
             django_mp = DjangoMultiPolygon([geos_geom.convex_hull], srid=4326)
 
         return django_mp, area_ha, union_poly
+
+    def generar_malla_3d(
+        self,
+        horizonte_horas: int = 6,
+        mesh_size: int = 120,
+        ensamble_viento: bool = None,
+    ) -> dict:
+        """
+        Genera los datos estructurados para visualización interactiva 3D (Three.js / WebGL):
+        - Malla de elevación real (Copernicus DEM 30m) recortada al área de interés y remuestreada.
+        - Matriz continua de tiempo de arribo del fuego (minutos) para animación 0h -> horizonte_horas.
+        - Clasificación de cobertura / cortafuegos físicos (vías, ríos, bofedales, matorral, pajonal).
+        - Metadatos de viento, límites WGS84 y coordenadas UTM para ubicar viviendas rurales en 3D.
+        """
+        usar_ensamble = self.ensamble_viento if ensamble_viento is None else bool(ensamble_viento)
+        horizonte_horas = max(1, int(horizonte_horas))
+        max_horizonte_min = horizonte_horas * 60.0
+
+        if not usar_ensamble or self.viento_kmh < 2.0:
+            tiempo_arribo, velocidad_maxima = self._calcular_tiempo_arribo_dijkstra(
+                self.dir_viento_grados, max_horizonte_min
+            )
+        else:
+            theta_0 = self.dir_viento_grados
+            theta_minus = (theta_0 - self.delta_viento_grados) % 360.0
+            theta_plus = (theta_0 + self.delta_viento_grados) % 360.0
+            t_0, v_0 = self._calcular_tiempo_arribo_dijkstra(theta_0, max_horizonte_min)
+            t_minus, v_minus = self._calcular_tiempo_arribo_dijkstra(theta_minus, max_horizonte_min)
+            t_plus, v_plus = self._calcular_tiempo_arribo_dijkstra(theta_plus, max_horizonte_min)
+            tiempo_arribo = np.minimum(t_0, np.minimum(t_minus, t_plus))
+            velocidad_maxima = max(v_0, v_minus, v_plus)
+
+        # Determinar ventana de recorte CEÑIDA estrictamente a la zona que se está quemando
+        burned_mask = tiempo_arribo <= max_horizonte_min
+        if np.any(burned_mask):
+            rows_b, cols_b = np.where(burned_mask)
+            r_center = int(round((int(rows_b.min()) + int(rows_b.max())) / 2.0))
+            c_center = int(round((int(cols_b.min()) + int(cols_b.max())) / 2.0))
+            span_r = int(rows_b.max() - rows_b.min())
+            span_c = int(cols_b.max() - cols_b.min())
+            span = max(span_r, span_c, 26)
+            # Recorte focalizado (~18% de margen topográfico alrededor del fuego, sin mostrar toda la provincia)
+            crop_size = min(self.grid_size, max(44, int(span * 1.36)))
+        else:
+            r_center = self.r0
+            c_center = self.c0
+            crop_size = min(self.grid_size, 64)
+
+        half_crop = crop_size // 2
+        r_start = max(0, min(self.grid_size - crop_size, r_center - half_crop))
+        c_start = max(0, min(self.grid_size - crop_size, c_center - half_crop))
+        r_end = r_start + crop_size
+        c_end = c_start + crop_size
+
+        dem_crop = self.dem[r_start:r_end, c_start:c_end]
+        comb_crop = self.combustible[r_start:r_end, c_start:c_end]
+        vias_crop = self.mascara_vias[r_start:r_end, c_start:c_end]
+        rios_crop = self.mascara_rios[r_start:r_end, c_start:c_end]
+        tiempo_crop = tiempo_arribo[r_start:r_end, c_start:c_end]
+
+        # Clasificar cobertura / combustible en 6 códigos compactos (0..5)
+        clase_crop = np.zeros_like(comb_crop, dtype=np.uint8)
+        clase_crop[comb_crop > 0.05] = 3
+        clase_crop[comb_crop > 0.25] = 4
+        clase_crop[comb_crop > 0.90] = 5
+        clase_crop[vias_crop > 0] = 1
+        clase_crop[rios_crop > 0] = 2
+
+        # Remuestreo bicúbico suave exacto (map_coordinates + mode='nearest', cero caída a 0m en bordes)
+        target_n = max(40, min(180, int(mesh_size)))
+        dem_valid = dem_crop.astype(np.float32).copy()
+        valid_mask = np.isfinite(dem_valid) & (dem_valid > 100.0)
+        if np.any(valid_mask) and not np.all(valid_mask):
+            dem_valid[~valid_mask] = float(np.median(dem_valid[valid_mask]))
+
+        try:
+            from scipy.ndimage import map_coordinates, gaussian_filter
+
+            coords_1d = np.linspace(0.0, float(crop_size - 1), target_n, dtype=np.float32)
+            grid_r, grid_c = np.meshgrid(coords_1d, coords_1d, indexing='ij')
+            coords = np.array([grid_r, grid_c])
+
+            dem_mesh = map_coordinates(dem_valid, coords, order=3, mode='nearest')
+            dem_mesh = gaussian_filter(dem_mesh, sigma=0.75, mode='nearest')
+            dem_mesh = np.clip(dem_mesh, float(np.min(dem_valid)) - 2.0, float(np.max(dem_valid)) + 2.0)
+
+            tiempo_finito = np.where(
+                np.isfinite(tiempo_crop) & (tiempo_crop <= max_horizonte_min),
+                tiempo_crop,
+                max_horizonte_min + 90.0,
+            ).astype(np.float32)
+            tiempo_mesh = map_coordinates(tiempo_finito, coords, order=1, mode='nearest')
+
+            idx = np.linspace(0, crop_size - 1, target_n).round().astype(int)
+            clase_mesh = clase_crop[np.ix_(idx, idx)]
+        except Exception:
+            idx = np.linspace(0, crop_size - 1, target_n).round().astype(int)
+            dem_mesh = dem_valid[np.ix_(idx, idx)]
+            tiempo_mesh = tiempo_crop[np.ix_(idx, idx)]
+            clase_mesh = clase_crop[np.ix_(idx, idx)]
+
+        # Coordenadas UTM exactas del recorte
+        crop_x_min = self.x_min + c_start * self.resolucion_m
+        crop_x_max = self.x_min + c_end * self.resolucion_m
+        crop_y_max = self.y_max - r_start * self.resolucion_m
+        crop_y_min = self.y_max - r_end * self.resolucion_m
+        extent_m = crop_size * self.resolucion_m
+        cell_size_m = extent_m / float(max(1, target_n - 1))
+
+        # Extraer polilíneas vectoriales 3D reales de carreteras y ríos dentro del recorte
+        crop_box_utm = box(crop_x_min, crop_y_min, crop_x_max, crop_y_max)
+
+        def sample_elev_norm(nx: float, nz: float) -> float:
+            fi = max(0.0, min(float(target_n - 1), nz * (target_n - 1)))
+            fj = max(0.0, min(float(target_n - 1), nx * (target_n - 1)))
+            r0_i = int(math.floor(fi))
+            c0_j = int(math.floor(fj))
+            r1_i = min(target_n - 1, r0_i + 1)
+            c1_j = min(target_n - 1, c0_j + 1)
+            dr_f = fi - r0_i
+            dc_f = fj - c0_j
+            e00 = float(dem_mesh[r0_i, c0_j])
+            e01 = float(dem_mesh[r0_i, c1_j])
+            e10 = float(dem_mesh[r1_i, c0_j])
+            e11 = float(dem_mesh[r1_i, c1_j])
+            return (
+                e00 * (1 - dr_f) * (1 - dc_f)
+                + e01 * (1 - dr_f) * dc_f
+                + e10 * dr_f * (1 - dc_f)
+                + e11 * dr_f * dc_f
+            )
+
+        def extraer_vectores_3d(lista_geoms, campo_tipo: str):
+            salida = []
+            paso_muestra_m = max(18.0, extent_m / 90.0)
+            for g_utm, nombre, cat in lista_geoms:
+                if not crop_box_utm.intersects(g_utm):
+                    continue
+                try:
+                    clipped = g_utm.intersection(crop_box_utm)
+                    if clipped.is_empty:
+                        continue
+                    lines = []
+                    if clipped.geom_type == 'LineString':
+                        lines = [clipped]
+                    elif clipped.geom_type == 'MultiLineString':
+                        lines = list(clipped.geoms)
+                    elif clipped.geom_type == 'GeometryCollection':
+                        lines = [g for g in clipped.geoms if g.geom_type == 'LineString']
+
+                    for ln in lines:
+                        if ln.length < 15.0:
+                            continue
+                        n_pts = max(2, min(80, int(math.ceil(ln.length / paso_muestra_m)) + 1))
+                        pts_3d = []
+                        for k in range(n_pts):
+                            pt = ln.interpolate(k / float(n_pts - 1), normalized=True)
+                            nx = max(0.0, min(1.0, (pt.x - crop_x_min) / max(1.0, extent_m)))
+                            nz = max(0.0, min(1.0, (crop_y_max - pt.y) / max(1.0, extent_m)))
+                            ev = sample_elev_norm(nx, nz)
+                            pts_3d.append([round(nx, 5), round(nz, 5), round(ev, 1)])
+                        salida.append({
+                            "nombre": nombre,
+                            campo_tipo: cat,
+                            "puntos": pts_3d,
+                        })
+                except Exception:
+                    continue
+            return salida
+
+        vias_3d = extraer_vectores_3d(self._vias_geoms_utm, "categoria")
+        rios_3d = extraer_vectores_3d(self._rios_geoms_utm, "tipo")
+
+        # Límites WGS84 del recorte
+        lons_b, lats_b = transform(
+            'EPSG:32718',
+            'EPSG:4326',
+            [crop_x_min, crop_x_max, crop_x_min, crop_x_max],
+            [crop_y_min, crop_y_min, crop_y_max, crop_y_max],
+        )
+        bounds_wgs84 = {
+            "west": round(float(min(lons_b)), 6),
+            "east": round(float(max(lons_b)), 6),
+            "south": round(float(min(lats_b)), 6),
+            "north": round(float(max(lats_b)), 6),
+        }
+
+        # Posición normalizada [0, 1] del punto de ignición dentro de la malla 3D
+        ign_r_local = (self.focos[0][0] - r_start) / float(max(1, crop_size - 1))
+        ign_c_local = (self.focos[0][1] - c_start) / float(max(1, crop_size - 1))
+        ign_r_local = max(0.0, min(1.0, ign_r_local))
+        ign_c_local = max(0.0, min(1.0, ign_c_local))
+        ign_elev = float(self.dem[self.focos[0][0], self.focos[0][1]])
+
+        # Preparar arrays planos compactos para JSON
+        tiempo_clean = np.where(
+            (tiempo_mesh <= max_horizonte_min) & np.isfinite(tiempo_mesh),
+            np.round(tiempo_mesh, 1),
+            -1.0,
+        )
+        elev_clean = np.round(dem_mesh, 1)
+
+        # Resumen de áreas quemadas hora por hora (sobre la grilla original a 30m)
+        celda_area_m2 = self.resolucion_m * self.resolucion_m
+        resumen_horas = []
+        for h in range(1, horizonte_horas + 1):
+            celdas_h = int(np.sum(tiempo_arribo <= h * 60.0))
+            area_m2_h = round(celdas_h * celda_area_m2, 1)
+            resumen_horas.append({
+                "hora": h,
+                "celdas_quemadas": celdas_h,
+                "area_m2": area_m2_h,
+                "area_ha": round(area_m2_h / 10000.0, 2),
+            })
+
+        return {
+            "grid_size": target_n,
+            "cell_size_m": round(cell_size_m, 2),
+            "extent_m": round(extent_m, 1),
+            "resolucion_original_m": self.resolucion_m,
+            "min_elev_m": round(float(np.min(dem_mesh)), 1),
+            "max_elev_m": round(float(np.max(dem_mesh)), 1),
+            "elevaciones": elev_clean.flatten().tolist(),
+            "combustibles": clase_mesh.flatten().astype(int).tolist(),
+            "tiempo_arribo_min": tiempo_clean.flatten().tolist(),
+            "ignicion": {
+                "lat": round(self.lat, 6),
+                "lon": round(self.lon, 6),
+                "norm_x": round(ign_c_local, 5),
+                "norm_z": round(ign_r_local, 5),
+                "elev_m": round(ign_elev, 1),
+            },
+            "viento": {
+                "velocidad_kmh": round(self.viento_kmh, 1),
+                "dir_grados": round(self.dir_viento_grados, 1),
+                "rumbo_avance_grados": round((self.dir_viento_grados + 180.0) % 360.0, 1),
+            },
+            "ffmc": round(self.ffmc, 1),
+            "horizonte_horas": horizonte_horas,
+            "horizonte_min": int(max_horizonte_min),
+            "velocidad_max_m_min": round(float(velocidad_maxima), 2),
+            "bounds_wgs84": bounds_wgs84,
+            "utm_bounds": {
+                "x_min": round(crop_x_min, 2),
+                "x_max": round(crop_x_max, 2),
+                "y_min": round(crop_y_min, 2),
+                "y_max": round(crop_y_max, 2),
+            },
+            "resumen_horas": resumen_horas,
+            "vias_3d": vias_3d,
+            "rios_3d": rios_3d,
+            "_crop_meta": {
+                "r_start": r_start,
+                "c_start": c_start,
+                "crop_size": crop_size,
+                "x_min": crop_x_min,
+                "y_max": crop_y_max,
+                "tiempo_arribo_crop": tiempo_crop,
+                "dem_crop": dem_crop,
+            },
+        }

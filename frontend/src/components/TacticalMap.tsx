@@ -19,7 +19,7 @@ import {
   Radio,
   X
 } from 'lucide-react';
-import type { Incidente, FocoCalor, Brigada, ViviendaRural, GrillaRiesgoOcurrenciaData } from '../types';
+import type { Incidente, FocoCalor, Brigada, ViviendaRural, GrillaRiesgoOcurrenciaData, HistoricoHuaycosANAResponse } from '../types';
 import { getMediaUrl } from '../services/api';
 import {
   LIMITE_PROVINCIAL_PARINACOCHAS,
@@ -79,6 +79,12 @@ interface TacticalMapProps {
   simulacionGeojson?: any | null;
   showSimulacionIsocronas?: boolean;
   onToggleSimulacionIsocronas?: (val: boolean) => void;
+  // Simulación de Huaycos (Flujos de Detritos / Post-Incendio)
+  huaycoGeojson?: any | null;
+  showHuaycoLayer?: boolean;
+  historicoHuaycosANA?: HistoricoHuaycosANAResponse | null;
+  showHistoricoHuaycosANA?: boolean;
+  onMapSetHuaycoCoords?: (lat: number, lon: number) => void;
   // Timeline filter states
   timeRange: 'today' | '24h' | '7d' | '30d' | '3m' | '6m' | 'custom';
   onChangeTimeRange: (val: 'today' | '24h' | '7d' | '30d' | '3m' | '6m' | 'custom') => void;
@@ -112,6 +118,11 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
   simulacionGeojson = null,
   showSimulacionIsocronas = true,
   onToggleSimulacionIsocronas,
+  huaycoGeojson = null,
+  showHuaycoLayer = true,
+  historicoHuaycosANA = null,
+  showHistoricoHuaycosANA = false,
+  onMapSetHuaycoCoords,
   onToggleModis,
   onToggleViirs,
   onToggleSerfor,
@@ -140,11 +151,13 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
   const onMapCreateIncidentRef = useRef(onMapCreateIncident);
   const onMapCreateViviendaRef = useRef(onMapCreateVivienda);
   const onMapSetSimCoordsRef = useRef(onMapSetSimCoords);
+  const onMapSetHuaycoCoordsRef = useRef(onMapSetHuaycoCoords);
 
   useEffect(() => {
     onMapCreateIncidentRef.current = onMapCreateIncident;
     onMapCreateViviendaRef.current = onMapCreateVivienda;
     onMapSetSimCoordsRef.current = onMapSetSimCoords;
+    onMapSetHuaycoCoordsRef.current = onMapSetHuaycoCoords;
     (window as any).__willai_create_incident = (lat: number, lon: number) => {
       onMapCreateIncidentRef.current?.(lat, lon);
     };
@@ -154,12 +167,16 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     (window as any).__willai_set_sim_coords = (lat: number, lon: number) => {
       onMapSetSimCoordsRef.current?.(lat, lon);
     };
+    (window as any).__willai_set_huayco_coords = (lat: number, lon: number) => {
+      onMapSetHuaycoCoordsRef.current?.(lat, lon);
+    };
     return () => {
       delete (window as any).__willai_create_incident;
       delete (window as any).__willai_create_vivienda;
       delete (window as any).__willai_set_sim_coords;
+      delete (window as any).__willai_set_huayco_coords;
     };
-  }, [onMapCreateIncident, onMapCreateVivienda, onMapSetSimCoords]);
+  }, [onMapCreateIncident, onMapCreateVivienda, onMapSetSimCoords, onMapSetHuaycoCoords]);
 
   const [isDateModalOpen, setIsDateModalOpen] = useState(false);
   const [inputDesde, setInputDesde] = useState(fechaDesde || '2026-05-01');
@@ -192,6 +209,8 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     serfor: L.LayerGroup;
     riesgoOcurrencia: L.LayerGroup;
     isocronasSimulacion: L.LayerGroup;
+    huaycoFlujo: L.LayerGroup;
+    historicoHuaycosANA: L.LayerGroup;
     incidentes: L.LayerGroup;
     brigadas: L.LayerGroup;
     viviendas: L.LayerGroup;
@@ -205,6 +224,8 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     serfor: L.layerGroup(),
     riesgoOcurrencia: L.layerGroup(),
     isocronasSimulacion: L.layerGroup(),
+    huaycoFlujo: L.layerGroup(),
+    historicoHuaycosANA: L.layerGroup(),
     incidentes: L.layerGroup(),
     brigadas: L.layerGroup(),
     viviendas: L.layerGroup(),
@@ -253,6 +274,8 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
     layersRef.current.serfor.addTo(map);
     layersRef.current.riesgoOcurrencia.addTo(map);
     layersRef.current.isocronasSimulacion.addTo(map);
+    layersRef.current.huaycoFlujo.addTo(map);
+    layersRef.current.historicoHuaycosANA.addTo(map);
     layersRef.current.incidentes.addTo(map);
     layersRef.current.brigadas.addTo(map);
     layersRef.current.viviendas.addTo(map);
@@ -328,6 +351,24 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
           ">
             ${SVG_ICONS.play} <span>Usar como Ignición para Simular</span>
           </button>
+          <button id="btn-simular-huayco-click" style="
+            background: #0284c7;
+            color: white;
+            border: none;
+            padding: 6px 12px;
+            border-radius: 6px;
+            font-size: 11px;
+            font-weight: 700;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            width: 100%;
+            box-shadow: 0 2px 6px rgba(2, 132, 199, 0.4);
+          ">
+            ${SVG_ICONS.droplet} <span>Simular Huayco desde Aquí</span>
+          </button>
         </div>
       `;
 
@@ -364,6 +405,16 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
           map.closePopup(popup);
           if (onMapSetSimCoordsRef.current) {
             onMapSetSimCoordsRef.current(lat, lon);
+          }
+        });
+      }
+
+      const btnHuayco = popupNode.querySelector('#btn-simular-huayco-click');
+      if (btnHuayco) {
+        btnHuayco.addEventListener('click', () => {
+          map.closePopup(popup);
+          if (onMapSetHuaycoCoordsRef.current) {
+            onMapSetHuaycoCoordsRef.current(lat, lon);
           }
         });
       }
@@ -752,6 +803,190 @@ export const TacticalMap: React.FC<TacticalMapProps> = ({
       console.warn('Error al renderizar capa de isócronas de propagación:', e);
     }
   }, [simulacionGeojson, showSimulacionIsocronas]);
+
+  // Update Huayco Debris-Flow Layer (Zonas de Profundidad de Lodo + Punto de Cabecera)
+  useEffect(() => {
+    const layer = layersRef.current.huaycoFlujo;
+    layer.clearLayers();
+    if (!showHuaycoLayer || !huaycoGeojson || !huaycoGeojson.features) return;
+
+    try {
+      const huaycoLayer = L.geoJSON(huaycoGeojson as any, {
+        style: (feat) => {
+          const p = feat?.properties || {};
+          return {
+            color: p.color || '#c2410c',
+            weight: p.nivel === 'critico' ? 2.5 : 1.6,
+            opacity: 0.95,
+            fillColor: p.color || '#c2410c',
+            fillOpacity: p.fillOpacity ?? 0.45,
+          };
+        },
+        onEachFeature: (feat, layerItem: any) => {
+          const p = feat.properties || {};
+          layerItem.bindPopup(`
+            <div style="font-family: inherit; font-size: 12px; color: #f8fafc; padding: 5px; min-width: 230px;">
+              <div style="font-size: 11px; font-weight: 800; color: #38bdf8; text-transform: uppercase; margin-bottom: 4px;">
+                ${SVG_ICONS.droplet} Flujo de Huayco (${(p.nivel || '').toUpperCase()})
+              </div>
+              <div style="font-size: 12px; font-weight: 700; color: #ffffff; margin-bottom: 6px;">${p.etiqueta}</div>
+              <div style="font-size: 11px; color: #cbd5e1;">
+                Superficie: <strong style="color: #fbbf24;">${Math.round(p.area_m2 || 0).toLocaleString('es-PE')} m²</strong> (${p.area_ha} ha)
+              </div>
+            </div>
+          `);
+        },
+      });
+
+      if (huaycoGeojson.punto_activacion?.coordinates) {
+        const [lonH, latH] = huaycoGeojson.punto_activacion.coordinates;
+        const originMarker = L.circleMarker([latH, lonH], {
+          radius: 7,
+          color: '#ffffff',
+          weight: 2.5,
+          fillColor: '#0284c7',
+          fillOpacity: 1.0,
+        }).bindPopup(`
+          <div style="font-family: inherit; font-size: 12px; color: #fff; padding: 4px;">
+            <strong style="color: #38bdf8;">${SVG_ICONS.droplet} Cabecera de Quebrada (Huayco)</strong>
+            <div style="font-size: 11px; color: #94a3b8; font-family: monospace; margin-top: 2px;">
+              Lat: ${latH.toFixed(5)}<br/>Lon: ${lonH.toFixed(5)}
+            </div>
+          </div>
+        `);
+        layer.addLayer(originMarker);
+      }
+
+      layer.addLayer(huaycoLayer);
+      if (mapInstanceRef.current && !mapInstanceRef.current.hasLayer(layer)) {
+        layer.addTo(mapInstanceRef.current);
+      }
+      if (mapInstanceRef.current && huaycoLayer.getBounds().isValid()) {
+        mapInstanceRef.current.fitBounds(huaycoLayer.getBounds(), { padding: [45, 45], maxZoom: 15 });
+      }
+    } catch (e) {
+      console.warn('Error al renderizar capa de huayco:', e);
+    }
+  }, [huaycoGeojson, showHuaycoLayer]);
+
+  // Update ANA Official Historical Huaycos & Critical Ravines Layer (Independent of wildfires)
+  useEffect(() => {
+    const layer = layersRef.current.historicoHuaycosANA;
+    layer.clearLayers();
+    if (!showHistoricoHuaycosANA || !historicoHuaycosANA) return;
+
+    try {
+      // 1. Puntos Críticos de Quebradas (ANA SNIRH)
+      (historicoHuaycosANA.puntos_criticos || []).forEach((pc) => {
+        const isMuyAlto = pc.peligro === 'Muy Alto';
+        const isAlto = pc.peligro === 'Alto';
+        const color = isMuyAlto ? '#dc2626' : isAlto ? '#ea580c' : '#0284c7';
+
+        const icon = L.divIcon({
+          className: 'custom-ana-pc-marker',
+          html: `
+            <div style="
+              width: 24px; height: 24px;
+              background: #0b1324;
+              border: 2.5px solid ${color};
+              border-radius: 50%;
+              display: flex; align-items: center; justify-content: center;
+              box-shadow: 0 0 10px ${color}99;
+              cursor: pointer;
+            " title="${pc.nombre} (${pc.distrito}) - Peligro ${pc.peligro}">
+              ${SVG_ICONS.droplet}
+            </div>
+          `,
+          iconSize: [24, 24],
+          iconAnchor: [12, 12],
+        });
+
+        const marker = L.marker([pc.lat, pc.lon], { icon, zIndexOffset: 1650 });
+        const anosTxt = pc.periodos?.length ? pc.periodos.join(', ') : 'Histórico';
+        marker.bindPopup(`
+          <div style="font-family: inherit; font-size: 12px; color: #f8fafc; padding: 4px; min-width: 250px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; border-bottom: 1px solid rgba(255,255,255,0.12); padding-bottom: 4px;">
+              <span style="font-size: 10px; font-weight: 800; color: #38bdf8; text-transform: uppercase;">
+                ${SVG_ICONS.droplet} PUNTO CRÍTICO ANA
+              </span>
+              <span style="font-size: 10px; font-weight: 800; padding: 1px 6px; border-radius: 4px; background: ${color}33; color: ${color}; border: 1px solid ${color};">
+                ${pc.peligro.toUpperCase()}
+              </span>
+            </div>
+            <div style="font-size: 13px; font-weight: 800; color: #ffffff; margin-bottom: 4px;">${pc.nombre}</div>
+            <div style="font-size: 11px; color: #cbd5e1; display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px;">
+              <span><strong>Ubicación:</strong> ${pc.sector} (${pc.distrito}, ${pc.provincia})</span>
+              <span><strong>Cuenca:</strong> ${pc.cuenca}</span>
+              <span><strong>Registros ANA:</strong> <strong style="color: #fbbf24;">${pc.recurrencia} vez/veces (${anosTxt})</strong></span>
+              ${pc.actividad ? `<span style="color: #94a3b8; font-size: 10.5px; margin-top: 2px;">${pc.actividad.slice(0, 140)}</span>` : ''}
+            </div>
+            <div style="display: flex; gap: 6px;">
+              <button onclick="window.__willai_set_huayco_coords && window.__willai_set_huayco_coords(${pc.lat}, ${pc.lon})" style="
+                flex: 1; background: #0284c7; color: #fff; border: none; padding: 6px 8px;
+                border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer;
+              ">Simular Huayco Aquí</button>
+              ${pc.enlace_ficha_pdf ? `
+                <a href="${pc.enlace_ficha_pdf}" target="_blank" rel="noreferrer" style="
+                  background: rgba(255,255,255,0.08); color: #38bdf8; border: 1px solid rgba(56,189,248,0.4);
+                  padding: 6px 8px; border-radius: 6px; font-size: 10.5px; font-weight: 700; text-decoration: none;
+                ">Ficha PDF</a>
+              ` : ''}
+            </div>
+          </div>
+        `);
+        layer.addLayer(marker);
+      });
+
+      // 2. Emergencias Hídricas / Huaycos Históricos (ANA 2020–2026)
+      (historicoHuaycosANA.eventos_historicos || []).forEach((ev) => {
+        const isFlujo = ev.tipo_evento.toLowerCase().includes('flujo');
+        const badgeColor = isFlujo ? '#06b6d4' : '#f59e0b';
+        const icon = L.divIcon({
+          className: 'custom-ana-ev-marker',
+          html: `
+            <div style="
+              width: 18px; height: 18px;
+              background: ${badgeColor};
+              border: 2px solid #ffffff;
+              border-radius: 4px;
+              transform: rotate(45deg);
+              box-shadow: 0 0 8px ${badgeColor}99;
+              cursor: pointer;
+            " title="[${ev.fecha_hora}] ${ev.tipo_evento}"></div>
+          `,
+          iconSize: [18, 18],
+          iconAnchor: [9, 9],
+        });
+
+        const marker = L.marker([ev.lat, ev.lon], { icon, zIndexOffset: 1550 });
+        marker.bindPopup(`
+          <div style="font-family: inherit; font-size: 12px; color: #f8fafc; padding: 4px; min-width: 250px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; border-bottom: 1px solid rgba(255,255,255,0.12); padding-bottom: 4px;">
+              <span style="font-size: 10px; font-weight: 800; color: ${badgeColor}; text-transform: uppercase;">
+                ${SVG_ICONS.clock} ${ev.tipo_evento}
+              </span>
+              <span style="font-size: 10px; color: #94a3b8; font-family: monospace;">${ev.fecha_hora}</span>
+            </div>
+            <div style="font-size: 11.5px; color: #ffffff; font-weight: 600; margin-bottom: 5px; line-height: 1.35;">
+              ${ev.evento}
+            </div>
+            ${ev.afectacion ? `<div style="font-size: 10.5px; color: #cbd5e1; margin-bottom: 8px; line-height: 1.35;">${ev.afectacion.slice(0, 180)}</div>` : ''}
+            <button onclick="window.__willai_set_huayco_coords && window.__willai_set_huayco_coords(${ev.lat}, ${ev.lon})" style="
+              width: 100%; background: #0284c7; color: #fff; border: none; padding: 6px 8px;
+              border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer;
+            ">Simular Huayco en este Punto Histórico</button>
+          </div>
+        `);
+        layer.addLayer(marker);
+      });
+
+      if (mapInstanceRef.current && !mapInstanceRef.current.hasLayer(layer)) {
+        layer.addTo(mapInstanceRef.current);
+      }
+    } catch (e) {
+      console.warn('Error al renderizar historial ANA de huaycos:', e);
+    }
+  }, [historicoHuaycosANA, showHistoricoHuaycosANA]);
 
   // Update Incidentes Layer (Generic Circular Markers, excluding closed incidents)
   useEffect(() => {

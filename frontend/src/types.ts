@@ -462,6 +462,230 @@ export interface SimulacionGeoJSON {
   }>;
 }
 
+export interface Vivienda3DSimulacion {
+  id: number;
+  codigo: string;
+  referencia: string;
+  comunidad: string;
+  habitantes: number;
+  material: string;
+  norm_x: number;
+  norm_z: number;
+  elev_m: number;
+  tiempo_impacto_min: number | null;
+  en_riesgo: boolean;
+}
+
+export interface SimulacionTerreno3D {
+  simulacion_id: number;
+  estado: string;
+  modelo: string;
+  grid_size: number;
+  cell_size_m: number;
+  extent_m: number;
+  resolucion_original_m: number;
+  min_elev_m: number;
+  max_elev_m: number;
+  elevaciones: number[];
+  combustibles: number[];
+  tiempo_arribo_min: number[];
+  ignicion: {
+    lat: number;
+    lon: number;
+    norm_x: number;
+    norm_z: number;
+    elev_m: number;
+  };
+  viento: {
+    velocidad_kmh: number;
+    dir_grados: number;
+    rumbo_avance_grados: number;
+  };
+  ffmc: number;
+  horizonte_horas: number;
+  horizonte_min: number;
+  velocidad_max_m_min: number;
+  bounds_wgs84: {
+    west: number;
+    east: number;
+    south: number;
+    north: number;
+  };
+  utm_bounds: {
+    x_min: number;
+    x_max: number;
+    y_min: number;
+    y_max: number;
+  };
+  resumen_horas: Array<{
+    hora: number;
+    celdas_quemadas: number;
+    area_m2: number;
+    area_ha: number;
+  }>;
+  vias_3d?: Array<{
+    nombre: string;
+    categoria: string;
+    puntos: Array<[number, number, number]>;
+  }>;
+  rios_3d?: Array<{
+    nombre: string;
+    tipo: string;
+    puntos: Array<[number, number, number]>;
+  }>;
+  viviendas: Vivienda3DSimulacion[];
+}
+
+export interface HuaycoResumen {
+  lat: number;
+  lon: number;
+  activado: boolean;
+  nivel_riesgo: 'sin_activacion' | 'moderado' | 'alto' | 'critico';
+  umbral_detonacion_mm_h: number;
+  exceso_lluvia_mm_h: number;
+  pendiente_cabecera_deg: number;
+  motivo_estado: string;
+  lluvia_mm_h: number;
+  lluvia_previa_72h_mm: number;
+  factor_post_incendio: number;
+  focos_firms_cercanos: number;
+  horizonte_min: number;
+  area_afectada_m2: number;
+  area_afectada_ha: number;
+  distancia_recorrida_m: number;
+  velocidad_max_m_s: number;
+  profundidad_max_m: number;
+  profundidad_desprendimiento_max_m?: number;
+  volumen_desprendido_m3?: number;
+  viviendas_en_riesgo: number;
+  carreteras_cortadas: Array<{ nombre: string; categoria: string }>;
+  recomendacion_evacuacion: string;
+}
+
+export interface HuaycoTerreno3D {
+  grid_size: number;
+  cell_size_m: number;
+  extent_m: number;
+  min_elev_m: number;
+  max_elev_m: number;
+  elevaciones: number[];
+  tiempo_arribo_min: number[];
+  profundidades_m: number[];
+  delta_terreno_m?: number[];
+  profundidad_desprendimiento_max_m?: number;
+  volumen_desprendido_m3?: number;
+  origen: {
+    lat: number;
+    lon: number;
+    norm_x: number;
+    norm_z: number;
+    elev_m: number;
+  };
+  horizonte_min: number;
+  lluvia_mm_h: number;
+  lluvia_previa_72h_mm: number;
+  factor_post_incendio: number;
+  velocidad_max_m_s: number;
+  profundidad_max_m: number;
+  bounds_wgs84: {
+    west: number;
+    east: number;
+    south: number;
+    north: number;
+  };
+  resumen_minutos: Array<{
+    minuto: number;
+    area_m2: number;
+    area_ha: number;
+  }>;
+  vias_3d?: Array<{
+    nombre: string;
+    categoria: string;
+    puntos: Array<[number, number, number]>;
+  }>;
+  rios_3d?: Array<{
+    nombre: string;
+    tipo: string;
+    puntos: Array<[number, number, number]>;
+  }>;
+  viviendas: Array<{
+    id: number;
+    codigo: string;
+    referencia: string;
+    comunidad: string;
+    habitantes: number;
+    norm_x: number;
+    norm_z: number;
+    elev_m: number;
+    tiempo_impacto_min: number | null;
+    profundidad_impacto_m: number;
+    en_riesgo: boolean;
+  }>;
+}
+
+export interface SimulacionHuaycoResponse {
+  resumen: HuaycoResumen;
+  geojson: {
+    type: 'FeatureCollection';
+    punto_activacion: { type: 'Point'; coordinates: [number, number] };
+    features: Array<{
+      type: 'Feature';
+      properties: {
+        nivel: 'moderado' | 'alto' | 'critico';
+        etiqueta: string;
+        area_m2: number;
+        area_ha: number;
+        color: string;
+        fillOpacity: number;
+      };
+      geometry: any;
+    }>;
+  };
+  terreno_3d: HuaycoTerreno3D;
+}
+
+export interface PuntoCriticoANA {
+  id: string;
+  tipo: string;
+  nombre: string;
+  provincia: string;
+  distrito: string;
+  sector: string;
+  cuenca: string;
+  peligro: string;
+  periodos: number[];
+  recurrencia: number;
+  actividad: string;
+  viviendas_referencia: number;
+  familias_referencia: number;
+  enlace_ficha_pdf: string;
+  lat: number;
+  lon: number;
+  es_parinacochas: boolean;
+  dentro_dem_3d: boolean;
+}
+
+export interface EventoHistoricoANA {
+  id: string;
+  tipo_evento: string;
+  fecha_hora: string;
+  evento: string;
+  afectacion: string;
+  unidad_hidrografica: string;
+  lat: number;
+  lon: number;
+  dentro_dem_3d: boolean;
+}
+
+export interface HistoricoHuaycosANAResponse {
+  fuente: string;
+  total_puntos_criticos: number;
+  total_parinacochas: number;
+  total_eventos_historicos: number;
+  puntos_criticos: PuntoCriticoANA[];
+  eventos_historicos: EventoHistoricoANA[];
+}
+
 // Modelos del Portal Público Ciudadano
 export interface IncidentePublico {
   id: number;
